@@ -4,8 +4,8 @@ Built into maliumd (mesa-patches 0078 and 0081; mesa.yml copies this
 directory to `src/gallium/frontends/d3d10umd/video`). The design and the
 board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
 
-- `vdec.c`, `vdec.h`: DXVA H.264, HEVC Main, VP9 profile 0 and AV1 Main
-  (8 bit) pictures decoded through vdpu383.sys's bring-up interface, one
+- `vdec.c`, `vdec.h`: DXVA H.264, HEVC Main and Main 10, VP9 profile 0
+  and AV1 Main (8 bit) pictures decoded through vdpu383.sys's bring-up interface, one
   decoder surface per DXVA surface index; each call an escape to maliwddm
   (`vdec_kmd.h`, docs/CHROMIUM-VIDEO.md C2), or straight to the device when
   that path is off; a fake decoder for CI
@@ -35,7 +35,7 @@ ff8de91ad7402abd08b56c62e2af945d73e45a7791b933a781d02df880a8fa7d  lib/v383_dxva_
 4f700310cb88d9600b90880b693e82df5b6c3fc66cbcdbbb3022b3d3a68db6e5  lib/vdpu383_h264.c
 463c6df35b8952eb2c0d431ff4d40109a61d695a85b30654889d46686b1f98e7  lib/vdpu383_h264.h
 2b008ae34c932bdd3c92eb66da7931ea4c69a9962f3e8c8cbedc57fc6a2861ed  lib/vdpu383_cabac.c
-5b1b7d7c56c6785222b9c5e170d800fe020aaf681587ae921ae3f7d799c88feb  lib/vdpu383_hevc.c
+2a91356b9c0c7cb8fa050872e1616bf17fcc5aa7d1a73c2195cf50e6257ec9e1  lib/vdpu383_hevc.c
 c35a4b745bc7c5f18884eaf64517c5f2994ac8c7f7fa025514018ffb87d41677  lib/vdpu383_hevc.h
 e55453b5b7769294f5180fc1893a7442c92fc8685fc0853166daf6aa50f4a89c  lib/vdpu383_hevc_cabac.c
 c383fb96f8e9f1a0b6fcd026e344789a017e21e3872323d2683c95952a2d1613  lib/vdpu383_vp9.c
@@ -99,3 +99,10 @@ decoder is told to read. vdec.c writes the same lines. On 2026-11-25 the
 two were identical for every 8-bit stream of the kits: 75 HEVC
 conformance streams, 215 VP9 test vectors, 21 AV1 streams, the 6 H.264
 conformance streams (the 10-bit ones are refused by the UMD on purpose).
+
+HEVC Main 10 (2026-12-09, branch vita-h265-p010): `lib/vdpu383_hevc.c`
+takes 10-bit pictures (the sha256 above is after that change; woa-rk3576
+branch vita-h265-p010 has the same file). The VDPU383 writes them as NV15
+(4 samples in 5 bytes; it has no 16-bit output layout), `vdec.c` lays the
+surfaces out in bytes for it (`vdec_options.depth10`), and the UMD unpacks
+each picture into the application's P010 texture on the GPU (Video.cpp).

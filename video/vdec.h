@@ -1,6 +1,6 @@
 /*
  * vdec.h - the user-mode driver's video decoder backend: DXVA pictures
- * (H.264, HEVC Main, VP9 profile 0, AV1 Main 8 bit) decoded by the RK3576
+ * (H.264, HEVC Main and Main 10, VP9 profile 0, AV1 Main 8 bit) decoded by the RK3576
  * VDPU383.
  *
  * Milestone V3a (docs/VIDEO-DECODE.md): the decoder is driven through
@@ -78,6 +78,10 @@ typedef struct vdec_options {
     unsigned vp9_options;
     /* 1: never decode into the application's texture (UmdVideoZeroCopy 0) */
     unsigned no_zero_copy;
+    /* HEVC: 1 for Main 10. The decoder writes NV15 (4 samples in 5 bytes,
+     * little-endian, luma rows then interleaved CbCr rows); vdec_picture
+     * and a zero-copy target have that layout, stride in bytes. */
+    unsigned depth10;
 } vdec_options;
 
 typedef struct vdec vdec;
@@ -88,6 +92,7 @@ typedef struct vdec_picture {
     const uint8_t *data;        /* luma rows, then chroma rows (NV12) */
     unsigned stride;            /* bytes per row, both planes */
     unsigned luma_rows;         /* rows of luma before the chroma starts */
+    unsigned bit_depth;         /* 8: NV12; 10: NV15 (vdec_options.depth10) */
     unsigned width, height;     /* the picture (H.264: macroblocks * 16; HEVC, VP9, AV1: as coded) */
 } vdec_picture;
 
@@ -170,7 +175,7 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
                      const V383_DXVA_Qmatrix_H264 *qm, const uint8_t *bitstream,
                      unsigned bitstream_len, vdec_picture *out, char *err, size_t errlen);
 
-/* HEVC Main: the slice segment NAL units, each behind 00 00 01
+/* HEVC Main and Main 10: the slice segment NAL units, each behind 00 00 01
  * (ConfigBitstreamRaw 1); qm when scaling_list_enabled_flag. */
 int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXVA_Qmatrix_HEVC *qm,
                      const uint8_t *bitstream, unsigned bitstream_len, vdec_picture *out,

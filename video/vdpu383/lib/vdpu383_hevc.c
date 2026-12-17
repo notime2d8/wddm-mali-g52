@@ -37,7 +37,10 @@
  *   VDPU383 HAL leaves the register 0.
  * - RCB sizes use integer arithmetic; with one tile and the bit depth fixed
  *   at 10, as MPP fixes it, the float results are exact.
- * - Only 4:2:0, 8 bit, raster NV12 output; no thumbnail (scale-down) output.
+ * - Only 4:2:0, raster output: NV12 for 8 bit, NV15 (MPP's YUV420SP_10BIT,
+ *   4 samples in 5 bytes, little-endian) for 10 bit; no thumbnail
+ *   (scale-down) output. The VDPU383 has no 16-bit (P010) output layout:
+ *   its output controls (register 9) are FBC, tile 4x4 and scale-down.
  *
  * Rebuilding the RPS table from DXVA (v383_hevc_rebuild_rps):
  *
@@ -1223,8 +1226,11 @@ int v383_hevc_build(const V383_HevcInput *in, V383_RegFile *rf)
 
     if (!pp || !in->aux_cpu || !in->surfaces || !rf || !in->stream_cpu)
         return V383_E_INVALID;
-    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) ||
-        V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) || V383_HEVC_SEPARATE_COLOUR_PLANE(pp))
+    /* Main (8 bit) and Main 10 (10 bit, the picture written as NV15:
+     * 4 samples in 5 bytes, hor_stride in bytes), luma and chroma alike. */
+    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_SEPARATE_COLOUR_PLANE(pp) ||
+        V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) ||
+        (V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 0 && V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 2))
         return V383_E_UNSUPPORTED;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (cur >= in->num_surfaces)

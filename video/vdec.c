@@ -77,6 +77,7 @@ struct vdec {
     unsigned max_w, max_h;
     unsigned width, height, hor, ver;
     unsigned frame_mbs_only, ctb;       /* H.264, HEVC: what the geometry was set up for */
+    unsigned depth10;                   /* HEVC Main 10: pictures are NV15, hor in bytes */
     unsigned colmv_off, cdf_off, surf_size;
     vdec_buf surf[VDEC_MAX_SURFACES];
     V383_Surface vs[VDEC_MAX_SURFACES];
@@ -571,7 +572,8 @@ static int setup_geometry(vdec *d, unsigned w, unsigned h, unsigned key, unsigne
     d->width = w;
     d->height = h;
     d->frame_mbs_only = key;
-    d->hor = align_up(w, 64);
+    /* NV15 (10 bit): 4 samples in 5 bytes, the row's bytes 64-aligned. */
+    d->hor = align_up(d->depth10 ? (w * 10 + 7) / 8 : w, 64);
     d->ver = align_up(h, 16);
     /* Zero copy decided for each stream geometry, from the texture of its
      * first picture: the surfaces' layout becomes the texture's. Rows as
@@ -1032,6 +1034,7 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
     d->codec = codec;
     if (opt)
         d->opt = *opt;
+    d->depth10 = codec == VDEC_CODEC_HEVC && d->opt.depth10;
     /* H.264, HEVC: a bound. VP9, AV1: the geometry of every surface, as
      * given (vdpu383test sizes them from the stream's largest frame). */
     d->max_w = width ? width : 16;
@@ -1220,6 +1223,7 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     out->data = d->in_tgt ? NULL : pic;
     out->stride = d->hor;
     out->luma_rows = d->ver;
+    out->bit_depth = d->depth10 ? 10 : 8;
     out->width = w;
     out->height = h;
     return 0;
@@ -1326,10 +1330,20 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
-    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) ||
-        V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp)) {
-        set_err(err, errlen, "HEVC Main only (bit depth %u, chroma format %u)",
+    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 ||
+        V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) ||
+        (V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 0 && V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != 2)) {
+        set_err(err, errlen, "HEVC Main and Main 10 only (bit depth %u, chroma format %u)",
                 V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) + 8u, V383_HEVC_CHROMA_FORMAT_IDC(pp));
+        goto fail;
+    }
+    /* The decoder writes what the SPS says, NV12 for 8 bit, NV15 for 10:
+     * a Main decoder (NV12 out) takes 8-bit pictures, a Main 10 decoder
+     * (vdec_options.depth10, P010 out) 10-bit ones. Players pick the
+     * profile from the stream's bit depth, as FFmpeg and VLC do. */
+    if (!d->opt.depth10 != !V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp)) {
+        set_err(err, errlen, "a %u-bit picture in a decoder made for %u bit",
+                V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) + 8u, d->opt.depth10 ? 10u : 8u);
         goto fail;
     }
     if (V383_HEVC_SCALING_LIST_ENABLED(pp) && !qm) {
