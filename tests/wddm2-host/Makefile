@@ -7,6 +7,9 @@ SRC = ../../drivers/maliwddm
 wddm2-host: test.c $(SRC)/wddm2plan.h
 	$(CC) $(CFLAGS) -o $@ test.c
 
+gpummu-host: virt.c $(SRC)/gpummu.h
+	$(CC) $(CFLAGS) -o $@ virt.c
+
 # What the first 2.0 probe got wrong must not come back: our own context as
 # dxgkrnl's physical adapter handle, a constant paging node, and the
 # segment's count pass decided by the pointer.
@@ -33,12 +36,19 @@ lint:
 	@grep -q 'level = FindLevel(Mw2Wanted(in.Want, in.Default));' $(SRC)/version.c || { echo "FAIL: the level is not the wanted version's"; exit 1; }
 	@grep -q 'ParamWrite(L"WddmProbeFellBackBuild", (ULONG)MW_BUILD);' $(SRC)/version.c || { echo "FAIL: a fallback does not record its build (no sticky fallback)"; exit 1; }
 	@grep -q 'in.FellBackBuild = ParamRead(L"WddmProbeFellBackBuild"' $(SRC)/version.c || { echo "FAIL: the sticky fallback is not read"; exit 1; }
+	@grep -q 'in.Retries = ParamRead(L"WddmProbeRetries"' $(SRC)/version.c || { echo "FAIL: the retry count is not read"; exit 1; }
+	@grep -q 'in.BackBoots = ParamRead(L"WddmProbeBackBoots"' $(SRC)/version.c || { echo "FAIL: the boots at 1.3 are not read"; exit 1; }
+	@grep -q 'ProbeRetry = out.Retry != 0;' $(SRC)/version.c || { echo "FAIL: a retry's confirm does not know it is one"; exit 1; }
+	@grep -q 'ParamDelete(L"WddmProbeFellBack");' $(SRC)/version.c || { echo "FAIL: a confirmed retry does not delete the fallback"; exit 1; }
 	@grep -q 'Mw2JournalMax(in.Want' $(SRC)/version.c || { echo "FAIL: the journal is not capped by Mw2JournalMax"; exit 1; }
 	@grep -q 'define MW_BC_SLOTS         MW2_JOURNAL_BOOTS' $(SRC)/probe.c || { echo "FAIL: journal boots not MW2_JOURNAL_BOOTS"; exit 1; }
+	@grep -q 'MwGpuMmu() && A->SlotOverlap > MW_OVERLAP_MARKED' $(SRC)/command.c || { echo "FAIL: shape 1 (GpuMmu) may overlap chains of different processes"; exit 1; }
 	@echo "lint: ok"
 
-run: wddm2-host lint
+run: wddm2-host gpummu-host lint
 	./wddm2-host
+	./gpummu-host
+	CC="$(CC)" python3 test-bind-step.py
 
 clean:
-	rm -f wddm2-host
+	rm -f wddm2-host gpummu-host

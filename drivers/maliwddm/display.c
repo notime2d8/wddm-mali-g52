@@ -25,7 +25,10 @@ static UINT BytesPerPixel(D3DDDIFORMAT F)
  * Display Driver sample offers identity and 90 the same way:
  * Windows-driver-samples, video/KMDOD/bdd_dmm.cxx). Windows picks
  * one in Settings > Display > Display orientation; identity stays the
- * default, so an HDMI monitor and the panel come up as they did.
+ * default, so an HDMI monitor comes up as it did. A panel mounted at an
+ * angle to its scan (PanelRotation, or GPU0.PROT from the firmware) is
+ * offered its upright rotation first (panelrot_calc.h, "an internal
+ * panel's upright rotation" below).
  *
  * The source mode is the panel's size at every rotation and dxgkrnl
  * creates the shared primary with those non-rotated dimensions ("Supporting
@@ -288,13 +291,14 @@ static ULONG EdidLength(const UCHAR *E, ULONG Len)
     return min(blocks, have) * 128;
 }
 
-static NTSTATUS EvalEdid(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+static NTSTATUS EvalMethod(MW_ADAPTER *A, ULONG Signature, ULONG Method, PACPI_EVAL_OUTPUT_BUFFER Out,
+                           ULONG OutSize)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
     RtlZeroMemory(&in, sizeof(in));
     in.Signature = Signature;
-    in.MethodNameAsUlong = (ULONG)'DIDE';       /* "EDID" */
+    in.MethodNameAsUlong = Method;
     in.Size = 0;
     in.ArgumentCount = 0;
     RtlZeroMemory(Out, OutSize);
@@ -321,10 +325,10 @@ static void ReadEdid(MW_ADAPTER *A)
      * DXGK_ACPI_PASS_ARGS_TO_CHILDREN; this method has no arguments, and
      * the plain signature is tried if that is refused. */
 #ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
-    st = EvalEdid(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, out, outSize);
+    st = EvalMethod(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, (ULONG)'DIDE', out, outSize);    /* "EDID" */
     if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
 #endif
-        st = EvalEdid(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
+        st = EvalMethod(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, (ULONG)'DIDE', out, outSize);
     MwLog(A, L"EdidEval", (ULONG)st);
     if (NT_SUCCESS(st) && out->Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE && out->Count >= 1 &&
         out->Argument[0].Type == ACPI_METHOD_ARGUMENT_BUFFER &&
@@ -337,6 +341,107 @@ static void ReadEdid(MW_ADAPTER *A)
     }
     ExFreePoolWithTag(out, MW_TAG);
     MwLog(A, L"EdidBytes", A->EdidSize);
+}
+
+/* ---- an internal panel's upright rotation (panelrot_calc.h) ----
+ *
+ * On a DSI boot (the firmware handed over a panel and its backlight) the
+ * path rotation that shows the panel the right way up comes from the
+ * PanelRotation setting, or else from GPU0.PROT, the firmware's own turn
+ * of its drawing for that panel. With one, the rotations offered and
+ * accepted follow PanelRotationLock, so that Windows comes up upright at
+ * its first configuration (Setup, the sign-in screen) instead of in the
+ * panel's scan orientation. An HDMI output never has a policy: it is
+ * offered all four and comes up unrotated, as before.
+ *
+ * Registry trace: PanelRotEval (the status of GPU0.PROT, when it was
+ * asked), PanelRotFrom (MW_PR_FROM_*), PanelUpright, PanelRotLock,
+ * PanelRotSeen; PanelRotRefused and the refused angle under
+ * PanelRotRefusedVidPn, Fail_PanelRotation or PanelRotCommitOutside, for
+ * the first eight. */
+
+/* GPU0.PROT, an integer. FALSE when the firmware has no such method (all
+ * firmware before it) or it returned something else. */
+static BOOLEAN EvalPanelRotation(MW_ADAPTER *A, ULONG *FwDeg)
+{
+    struct { ACPI_EVAL_OUTPUT_BUFFER Out; UCHAR Pad[32]; } out;
+    NTSTATUS st;
+
+#ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
+    st = EvalMethod(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, (ULONG)'TORP', &out.Out, sizeof(out));  /* "PROT" */
+    if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
+#endif
+        st = EvalMethod(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, (ULONG)'TORP', &out.Out, sizeof(out));
+    MwLog(A, L"PanelRotEval", (ULONG)st);
+    if (!NT_SUCCESS(st) || out.Out.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out.Out.Count < 1 ||
+        out.Out.Argument[0].Type != ACPI_METHOD_ARGUMENT_INTEGER)
+        return FALSE;
+    *FwDeg = out.Out.Argument[0].Argument;
+    return TRUE;
+}
+
+/* PASSIVE_LEVEL, from MwDisplayStart. The backlight resource is the panel
+ * (backlight.c); MwBacklightStart maps it later, before any VidPN call. */
+static void PanelRotationStart(MW_ADAPTER *A)
+{
+    ULONG set = MwSetting(A, L"PanelRotation", MW_PR_UNSET), fw = 0;
+    BOOLEAN acpi = FALSE;
+    UINT from = MW_PR_FROM_NONE;
+
+    A->PanelUpright = 0;
+    A->PanelFrom = MW_PR_FROM_NONE;
+    A->PanelLock = MwPrLock(MwSetting(A, L"PanelRotationLock", MW_PR_LOCK_FIRST));
+    A->PanelSeen = MwSetting(A, L"PanelRotationSeen", 0) != 0;
+    A->PanelRefused = 0;
+    if (MwBacklightPresent(A)) {
+        if (!MwPrValid(set))
+            acpi = EvalPanelRotation(A, &fw);
+        A->PanelUpright = MwPrUpright(set, acpi, fw, &from);
+        A->PanelFrom = from;
+    }
+    MwLog(A, L"PanelRotFrom", A->PanelFrom);
+    MwLog(A, L"PanelUpright", A->PanelUpright);
+    MwLog(A, L"PanelRotLock", A->PanelLock);
+    MwLog(A, L"PanelRotSeen", (ULONG)A->PanelSeen);
+}
+
+/* The policy is the panel's: the internal output, through this file's
+ * VidPN (not hpd.c's own, at HdmiHpd 3). */
+static BOOLEAN PanelInternal(MW_ADAPTER *A)
+{
+    return A->PanelUpright != 0 && A->BlVa != NULL && !A->Hdmi.Switch;
+}
+
+UINT MwPanelRotMask(MW_ADAPTER *A)
+{
+    return MwPrMask(PanelInternal(A), A->PanelUpright, A->PanelLock, A->PanelSeen != 0);
+}
+
+static BOOLEAN PanelAllows(MW_ADAPTER *A, UINT Deg)
+{
+    return Deg == ~0u || MwPrAllowed(MwPanelRotMask(A), Deg);
+}
+
+static void PanelRefuse(MW_ADAPTER *A, UINT Deg, PCWSTR Why)
+{
+    LONG n = InterlockedIncrement(&A->PanelRefused);
+
+    if (n <= 8) {
+        MwLog(A, Why, Deg);
+        MwLog(A, L"PanelRotRefused", (ULONG)n);
+    }
+}
+
+/* Windows committed Deg (a commit or a smooth rotation): the first upright
+ * one under the "first" lock opens the other rotations, and is kept. */
+static void PanelCommitted(MW_ADAPTER *A, UINT Deg)
+{
+    if (Deg != ~0u &&
+        MwPrBecomesSeen(PanelInternal(A), A->PanelUpright, A->PanelLock, A->PanelSeen != 0, Deg) &&
+        InterlockedExchange(&A->PanelSeen, 1) == 0) {
+        MwSetSetting(A, L"PanelRotationSeen", 1);
+        MwLog(A, L"PanelRotSeen", 1);
+    }
 }
 
 /* ---- PnP ---- */
@@ -362,6 +467,7 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     A->RotDeg = 0;
     A->RotateFlips = MwSetting(A, L"RotateFlips", 0) != 0;
     ReadEdid(A);
+    PanelRotationStart(A);
     {
         BOOLEAN fromEdid = A->EdidSize != 0 && TimingFromEdid(A);
         if (!fromEdid)
@@ -553,6 +659,17 @@ NTSTATUS APIENTRY MwIsSupportedVidPn(IN_CONST_HANDLE hAdapter, DXGKARG_ISSUPPORT
             Arg->IsVidPnSupported = FALSE;
         if (pinned != NULL)
             setIf->pfnReleaseModeInfo(set, pinned);
+        /* A rotation the panel does not offer now (panelrot_calc.h): above
+         * all the identity a configuration saved before the policy has, so
+         * that Windows builds a new one from what EnumVidPnCofuncModality
+         * offers. */
+        if (Arg->IsVidPnSupported) {
+            UINT deg = VidPnDegrees(vidpn, Arg->hDesiredVidPn, 0);
+            if (!PanelAllows(dev, deg)) {
+                Arg->IsVidPnSupported = FALSE;
+                PanelRefuse(dev, deg, L"PanelRotRefusedVidPn");
+            }
+        }
     }
     vidpn->pfnReleaseSourceModeSet(Arg->hDesiredVidPn, set);
     return STATUS_SUCCESS;
@@ -751,12 +868,15 @@ NTSTATUS APIENTRY MwEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
                 }
             }
             if (upd.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
+                /* All four, or on a mounted panel what PanelRotationLock
+                 * offers now (panelrot_calc.h). */
+                UINT mask = MwPanelRotMask(dev);
                 RtlZeroMemory(&upd.ContentTransformation.RotationSupport,
                               sizeof(upd.ContentTransformation.RotationSupport));
-                upd.ContentTransformation.RotationSupport.Identity = 1;
-                upd.ContentTransformation.RotationSupport.Rotate90 = 1;
-                upd.ContentTransformation.RotationSupport.Rotate180 = 1;
-                upd.ContentTransformation.RotationSupport.Rotate270 = 1;
+                upd.ContentTransformation.RotationSupport.Identity = MwPrAllowed(mask, 0) ? 1 : 0;
+                upd.ContentTransformation.RotationSupport.Rotate90 = MwPrAllowed(mask, 90) ? 1 : 0;
+                upd.ContentTransformation.RotationSupport.Rotate180 = MwPrAllowed(mask, 180) ? 1 : 0;
+                upd.ContentTransformation.RotationSupport.Rotate270 = MwPrAllowed(mask, 270) ? 1 : 0;
                 /* No Offset bits at 1.3: they belong to path-independent
                  * rotation, an interface (WDDM1_3_PATH_INDEPENDENT_ROTATION)
                  * after the WDDM1_3 this driver registers there. At 2.x the
@@ -781,10 +901,10 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
                                              const DXGKARG_SETVIDPNSOURCEVISIBILITY *Arg)
 {
     MW_ADAPTER *dev = (MW_ADAPTER *)hAdapter;
-    /* HdmiExtend's second source has its own (hpd.c). Without it the
-     * source is always 0. */
-    if (Arg->VidPnSourceId == 1 && MwDualOn(dev))
-        return MwDualVisibility(dev, Arg->Visible);
+    /* HdmiExtend's second source and TripleDisplay's third have their own
+     * (hpd.c). Without them the source is always 0. */
+    if (Arg->VidPnSourceId != 0 && Arg->VidPnSourceId < MwSrcCount(dev))
+        return MwDualVisibility(dev, Arg->VidPnSourceId, Arg->Visible);
     dev->SourceVisible = Arg->Visible;
     if (Arg->Visible) dev->VisibleOn++; else dev->VisibleOff++;
     if (dev->Hdmi.Switch) {
@@ -875,8 +995,16 @@ NTSTATUS APIENTRY MwCommitVidPn(IN_CONST_HANDLE hAdapter, const DXGKARG_COMMITVI
         /* The path's rotation: the driver must always take it here, and
          * at UpdateActiveVidPnPresentPath for a smooth rotation (WDDM 1.2,
          * "Optimized screen rotation support"). */
-        if (ours)
-            SetRotation(dev, VidPnDegrees(vidpn, Arg->hFunctionalVidPn, 0), L"CommitRotation");
+        if (ours) {
+            UINT deg = VidPnDegrees(vidpn, Arg->hFunctionalVidPn, 0);
+            SetRotation(dev, deg, L"CommitRotation");
+            /* IsSupportedVidPn refused anything else; a commit is not
+             * refused (there is nothing to fall back to), only counted. */
+            if (!PanelAllows(dev, deg))
+                PanelRefuse(dev, deg, L"PanelRotCommitOutside");
+            else
+                PanelCommitted(dev, deg);
+        }
     } else if (NT_SUCCESS(st)) {
         /* Nothing pinned: the source is being turned off. AcquirePinnedModeInfo
          * says so with an informational status (0x401E0307), which is not
@@ -910,6 +1038,10 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
         MwLog(dev, L"Fail_UpdatePathRotation", (ULONG)r);
         return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
+    if (!PanelAllows(dev, deg)) {
+        PanelRefuse(dev, deg, L"Fail_PanelRotation");
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
     /* The scaling of a smaller source mode can change here too. */
     if (!dev->Hdmi.Switch && !IsNative(dev, dev->SrcWidth, dev->SrcHeight)) {
         UINT how = SclFromPath(Arg->VidPnPresentPathInfo.ContentTransformation.Scaling);
@@ -921,6 +1053,7 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
             return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
     SetRotation(dev, deg, L"UpdatePathRotation");
+    PanelCommitted(dev, deg);
     return STATUS_SUCCESS;
 }
 
@@ -1037,10 +1170,13 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
     ULONG64 t0 = MwTick();
 
     if (Arg->VidPnSourceId != 0) {
-        if (Arg->VidPnSourceId == 1 && MwDualOn(dev))
+        if (Arg->VidPnSourceId < MwSrcCount(dev))
             return MwDualSetAddress(dev, Arg);
         return STATUS_INVALID_PARAMETER;
     }
+    /* TripleDisplay: which source this primary is on (MW_ALLOCATION). */
+    if (p != NULL && dev->Hdmi.Triple)
+        p->FlipSrc = 1;
     /* The gap since the previous flip: with FlipIntervals, the flip rate. */
     if (dev->FlipTick != 0) {
         ULONG64 gap = t0 - dev->FlipTick;
@@ -1052,6 +1188,8 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
     dev->ScanAddr = Arg->PrimaryAddress;
     dev->ScanAlloc = p;
     dev->Flips++;
+    if (p != NULL && !(p->Flags & MW_ALLOC_PRIMARY))
+        dev->FlipsDirect++;     /* DirectFlip: DWM flipped an application's buffer */
     dev->FlipTick = t0;
     if (dev->QCount != 0)
         dev->FlipsWhileBusy++;
@@ -1077,6 +1215,10 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
         } else {
             dev->WhyNotMapped++;
         }
+        /* DirectFlip: an application's buffer, its stamp and, if the window
+         * did not go onto it, why (8: the window was busy). */
+        if (p != NULL && !(p->Flags & MW_ALLOC_PRIMARY))
+            MwDfFlipNote(dev, p, !dev->SourceVisible ? 9 : why != 0 ? why : dev->ShownSeq == seq ? 0 : 8);
     }
     if (dev->Hdmi.Switch) {
         dev->Hdmi.LastFlipWH = p != NULL ? (LONG)(p->Width << 16 | (p->Height & 0xFFFF)) : 0;

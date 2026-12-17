@@ -1,0 +1,16 @@
+/tests/audjack-host/audjack-host
+/tests/dp-host/dp-host
+/tests/dual-host/dual-host
+/tests/gpuclk-host/gpuclk-host
+/tests/hdmi-host/hdmi-host
+/tests/malikm-host/malikm-host
+/tests/modes-host/modes-host
+/tests/panelrot-host/panelrot-host
+/tests/perfdata-host/perfdata-host
+/tests/rotate-host/rotate-host
+/tests/slots-host/slots-host
+/tests/dflip-host/dflip-host
+/tests/thermal-host/thermal-host
+/tests/vdec-host/vdec-host
+/tests/vsync-host/vsync-host
+/tests/wddm2-host/wddm2-host

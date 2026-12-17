@@ -12,10 +12,34 @@
 
 /* ---- the segment ---- */
 
+/* The segment's size in bytes, read once from SegmentMB (maliwddm.h). */
+ULONG64 MwSegmentSize(MW_ADAPTER *A)
+{
+    if (A->SegmentBytes == 0) {
+        ULONG mb = MwSetting(A, L"SegmentMB", MW_SEGMENT_MB_DEFAULT);
+        if (mb < MW_SEGMENT_MB_MIN)
+            mb = MW_SEGMENT_MB_MIN;
+        if (mb > MW_SEGMENT_MB_MAX)
+            mb = MW_SEGMENT_MB_MAX;
+        MwLog(A, L"SegmentMB", mb);
+        A->SegmentBytes = (ULONG64)mb << 20;
+    }
+    return A->SegmentBytes;
+}
+
+#define MW_VIRTUAL_SEGMENT_SIZE (2ULL * 1024 * 1024 * 1024)
+#define MW_PAGING_DMA_SIZE (10 * PAGE_SIZE)
+
+/* Shape 1 (GpuMmu) keeps its fixed 2 GB segment; physical mode follows
+ * SegmentMB. */
+static ULONG64 SegmentCapacity(MW_ADAPTER *A)
+{
+    return MwGpuMmu() ? MW_VIRTUAL_SEGMENT_SIZE : MwSegmentSize(A);
+}
+
 NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 {
     DXGK_QUERYSEGMENTOUT3 *out = (DXGK_QUERYSEGMENTOUT3 *)Info->pOutputData;
-    UNREFERENCED_PARAMETER(A);
 
     if (Info->OutputDataSize < sizeof(*out))
         return STATUS_BUFFER_TOO_SMALL;
@@ -26,8 +50,8 @@ NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     DXGK_SEGMENTDESCRIPTOR3 *d = &out->pSegmentDescriptor[0];
     RtlZeroMemory(d, sizeof(*d));
     d->BaseAddress.QuadPart = MK_VA_START;  /* nominal: nothing uses aperture offsets */
-    d->Size = MW_SEGMENT_SIZE;
-    d->CommitLimit = MW_SEGMENT_SIZE;
+    d->Size = MwSegmentSize(A);
+    d->CommitLimit = MwSegmentSize(A);
     d->Flags.Aperture = TRUE;
     /* DXGK_SEGMENTFLAGS: CpuVisible "has no meaning for an aperture segment",
      * except for a primary whose UMD has not set UseAlternateVA, which is
@@ -39,6 +63,8 @@ NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     /* The Mali is not coherent with the CPU caches, so VidMm maps CPU views
      * of these allocations uncached, as malikm's write-combined BOs. */
     d->Flags.CacheCoherent = FALSE;
+    /* DirectFlip (setting): allocations here may be flipped to directly. */
+    d->Flags.DirectFlip = MwDirectFlipPart(A, MW_DFLIP_PART_SEGMENT);
     /* As viogpu3d. Paging buffers stay empty: map and unmap are done on
      * the CPU while the paging buffer is built. */
     out->PagingBufferSegmentId = MW_SEGMENT_ID;
@@ -72,7 +98,6 @@ NTSTATUS MwQuerySegment4(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     DXGK_SEGMENTDESCRIPTOR4 *d;
     const MW2_PLAN *p = &MwPlan;
     SIZE_T stride;
-    UNREFERENCED_PARAMETER(A);
 
     if (out == NULL || Info->OutputDataSize < sizeof(*out))
         return STATUS_BUFFER_TOO_SMALL;
@@ -93,8 +118,8 @@ NTSTATUS MwQuerySegment4(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     RtlZeroMemory(out->pSegmentDescriptor, stride * p->NbSegment);
     d = (DXGK_SEGMENTDESCRIPTOR4 *)out->pSegmentDescriptor;
     d->BaseAddress.QuadPart = MK_VA_START;
-    d->Size = MW_SEGMENT_SIZE;
-    d->CommitLimit = MW_SEGMENT_SIZE;
+    d->Size = SegmentCapacity(A);
+    d->CommitLimit = d->Size;
     d->Flags.Aperture = p->SegAperture;
     d->Flags.CpuVisible = p->SegCpuVisible;         /* the shared primary, as above */
     d->Flags.CacheCoherent = p->SegCacheCoherent;
@@ -104,10 +129,13 @@ NTSTATUS MwQuerySegment4(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     /* The bits as wddm2plan.h names them (and the host test checks). */
     if (d->Flags.Value != Mw2SegmentFlags(p))
         MwBc("QUERYSEGMENT4: flags 0x%08x, the plan says 0x%08x", d->Flags.Value, Mw2SegmentFlags(p));
+    /* DirectFlip (setting), outside the plan: allocations here may be
+     * flipped to directly. */
+    d->Flags.DirectFlip = MwDirectFlipPart(A, MW_DFLIP_PART_SEGMENT);
     out->NbSegment = p->NbSegment;
     out->PagingBufferSegmentId = p->PagingBufferSegmentId;
-    out->PagingBufferSize = 10 * PAGE_SIZE;
-    out->PagingBufferPrivateDataSize = 0;
+    out->PagingBufferSize = MW_PAGING_DMA_SIZE;
+    out->PagingBufferPrivateDataSize = MwGpuMmu() ? MW_PAGING_RECORD_COUNT * MW_PAGING_RECORD_BYTES : 0;
     return STATUS_SUCCESS;
 }
 
@@ -224,7 +252,7 @@ void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D)
     D->Bytes = (mw_u64)A->MemBytes;
     D->PeakBytes = (mw_u64)A->MemPeakBytes;
     D->ResidentBytes = (mw_u64)A->MemResidentBytes;
-    D->SegmentSize = MW_SEGMENT_SIZE;
+    D->SegmentSize = SegmentCapacity(A);
     D->Count = (mw_u32)A->MemCount;
     D->ResidentCount = (mw_u32)A->MemResidentCount;
     D->Creates = (mw_u32)A->MemCreates;
@@ -255,7 +283,7 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     MW_ALLOCATION *alloc;
     ULONG pages;
 
-    if (In->Size == 0 || In->Size > MW_SEGMENT_SIZE)
+    if (In->Size == 0 || In->Size > SegmentCapacity(A))
         return STATUS_INVALID_PARAMETER;
     pages = (ULONG)((In->Size + PAGE_SIZE - 1) >> PAGE_SHIFT);
     alloc = (MW_ALLOCATION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*alloc), MW_TAG);
@@ -270,9 +298,12 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     alloc->Format = (D3DDDIFORMAT)In->Format;
 
     /* The GPU address, for the allocation's whole life. */
-    ExAcquireFastMutex(&A->MmuLock);
-    BOOLEAN ok = A->GpuUp && MkVaAlloc(&A->Gpu, pages, !(In->Flags & MW_ALLOC_NOEXEC), &alloc->GpuVa);
-    ExReleaseFastMutex(&A->MmuLock);
+    BOOLEAN ok = TRUE;
+    if (!MwGpuMmu() || (alloc->Flags & MW_ALLOC_PRIMARY)) {
+        ExAcquireFastMutex(&A->MmuLock);
+        ok = A->GpuUp && MkVaAlloc(&A->Gpu, pages, !(In->Flags & MW_ALLOC_NOEXEC), &alloc->GpuVa);
+        ExReleaseFastMutex(&A->MmuLock);
+    }
     if (!ok && A->GpuUp) {
         ExFreePoolWithTag(alloc, MW_TAG);
         InterlockedIncrement(&A->MemCreateFails);
@@ -303,11 +334,41 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     Out->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     Out->Flags.Value = 0;
     Out->Flags.CpuVisible = TRUE;
+    if (MwGpuMmu()) {
+        /* Every allocation, not only primaries: MAP_APERTURE_SEGMENT is
+         * the one place the driver learns an allocation's pages (its MDL),
+         * and the window presents (DoPresent), MW_ESCAPE_READ, the video
+         * decoder's export and the scan-out copies all work from them.
+         * With primaries only, a blt present found no pages: Heaven's
+         * Direct3D window was black in shape 1 (Vita 2026-12-14). The
+         * aperture is not programmed for an allocation with no fixed
+         * address (BuildPaging1x), so this costs a range of the segment. */
+        Out->Flags.AccessedPhysically = TRUE;
+        Out->Flags.ExplicitResidencyNotification = !Out->Flags.AccessedPhysically;
+    }
     /* VidMm backs an allocation with write-combined pages unless told
      * otherwise, and the CPU reads those at about 100 MB/s: a 2560x1440
      * present took 80 ms in the blt alone (2026-11-27). */
-    if (In->Flags & MW_ALLOC_CACHED)
+    if ((In->Flags & MW_ALLOC_CACHED) && (!MwGpuMmu() || Out->Flags.AccessedPhysically))
         Out->Flags.Cached = TRUE;
+    /* MW_ALLOC_ONDEMAND: VidMm gives the allocation a CPU address at the
+     * lock instead of reserving one (32 MB, measured) at creation. Asked
+     * for by the UMD; AllocOnDemand 1 in the registry asks for it on every
+     * plain buffer, 2 never (the old behaviour whatever the UMD says). */
+    if (A->AllocOnDemand != 2 && !(In->Flags & (MW_ALLOC_PRIMARY | MW_ALLOC_CACHED)) &&
+        ((In->Flags & MW_ALLOC_ONDEMAND) || A->AllocOnDemand == 1)) {
+        Out->Flags.CpuVisibleOnDemand = TRUE;
+        InterlockedIncrement(&A->MemOnDemand);
+    }
+    /* A cached allocation whose UMD asks for it itself (the Vulkan present
+     * buffer MW_ESCAPE_READ copies from, with MALIKM_KMT_READ=2): nothing in
+     * user mode ever locks it, so it needs no CPU address at all. Never by
+     * the registry setting, and never dxgkrnl's own (MW_ALLOC_CPU). */
+    if (A->AllocOnDemand != 2 && (In->Flags & MW_ALLOC_ONDEMAND) &&
+        (In->Flags & (MW_ALLOC_PRIMARY | MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
+        Out->Flags.CpuVisibleOnDemand = TRUE;
+        InterlockedIncrement(&A->MemOnDemand);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -321,7 +382,7 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     MwCopyForget(A, Alloc, TRUE);
     ExAcquireFastMutex(&A->MmuLock);
     MwScanUnmap(A, Alloc);
-    if (Alloc->Mapped && A->GpuUp)
+    if (Alloc->Mapped && A->GpuUp && (!MwGpuMmu() || Alloc->GpuVa != 0))
         MkMmuUnmapPages(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     if (Alloc->GpuVa != 0 && A->GpuUp)
         MkVaFree(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
@@ -381,11 +442,13 @@ NTSTATUS APIENTRY MwDescribeAllocation(IN_CONST_HANDLE hAdapter, DXGKARG_DESCRIB
      * 241.70 MHz is 59.998 Hz. The firmware's own mode on the panel is
      * exactly 60 (display.c TimingMadeUp), which is why 60/1 never
      * mattered there. */
-    if (a != NULL && MwDualOn(a) && (alloc->Flags & MW_ALLOC_PRIMARY) && MwDualSourceOfAlloc(a, alloc) == 1 &&
-        a->Hdmi.S2.RefDen != 0) {
-        /* HdmiExtend: a primary of source 1's size has source 1's rate. */
-        Arg->RefreshRate.Numerator = a->Hdmi.S2.RefNum;
-        Arg->RefreshRate.Denominator = a->Hdmi.S2.RefDen;
+    ULONG src = a != NULL && MwDualOn(a) && (alloc->Flags & MW_ALLOC_PRIMARY) ? MwDualSourceOfAlloc(a, alloc) : 0;
+
+    if (src != 0 && MwSrcN(a, src)->RefDen != 0) {
+        /* HdmiExtend: a primary of source 1's size has source 1's rate
+         * (TripleDisplay: source 2's likewise). */
+        Arg->RefreshRate.Numerator = MwSrcN(a, src)->RefNum;
+        Arg->RefreshRate.Denominator = MwSrcN(a, src)->RefDen;
     } else if (a != NULL && a->Hdmi.Switch && (alloc->Flags & MW_ALLOC_PRIMARY) && a->Hdmi.RefDen != 0) {
         Arg->RefreshRate.Numerator = a->Hdmi.RefNum;
         Arg->RefreshRate.Denominator = a->Hdmi.RefDen;
@@ -560,7 +623,8 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
             pages = alloc->Pages;
         PPFN_NUMBER pfn = MmGetMdlPfnArray(Arg->MapApertureSegment.pMdl) + Arg->MapApertureSegment.MdlOffset;
         ExAcquireFastMutex(&a->MmuLock);
-        st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
+        if (!MwGpuMmu() || alloc->GpuVa != 0)
+            st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);
         MemResident(a, alloc, alloc->Mapped);
         alloc->Mdl = Arg->MapApertureSegment.pMdl;
@@ -596,7 +660,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
-        if (alloc->Mapped)
+        if (alloc->Mapped && (!MwGpuMmu() || alloc->GpuVa != 0))
             MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
         alloc->Mapped = FALSE;
         alloc->MdlPages = 0;
@@ -629,6 +693,31 @@ NTSTATUS APIENTRY MwBuildPagingBuffer(IN_CONST_HANDLE hAdapter, DXGKARG_BUILDPAG
         MwProbePagingOp((ULONG)Arg->Operation, !NT_SUCCESS(st));
         return st;
     }
+    if (MwGpuMmu()) {
+        st = MwBuildVirtualPagingMarker(Arg);
+        if (!NT_SUCCESS(st))
+            return st;
+        switch (Arg->Operation) {
+        case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+        case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+            st = BuildPaging1x(a, Arg);
+            break;
+        case DXGK_OPERATION_NOTIFY_RESIDENCY: {
+            MW_ALLOCATION *alloc = Arg->NotifyResidency.hAllocation;
+            if (alloc != NULL && !(alloc->Flags & MW_ALLOC_PRIMARY)) {
+                ExAcquireFastMutex(&a->MmuLock);
+                MemResident(a, alloc, (BOOLEAN)Arg->NotifyResidency.Resident);
+                ExReleaseFastMutex(&a->MmuLock);
+            }
+            break;
+        }
+        default:
+            st = Mw2xPagingOp(a, Arg) ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+            break;
+        }
+        MwProbePagingOp((ULONG)Arg->Operation, !NT_SUCCESS(st));
+        return STATUS_SUCCESS;
+    }
     /* WDDM 2.x (wddm2x.c). dxgmms2 accepts only STATUS_SUCCESS or
      * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER from this DDI; anything else
      * is bugcheck 0x10E. Map and unmap are done as before; the operations a
@@ -653,6 +742,8 @@ NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_A
 {
     MW_ALLOCATION *alloc;
 
+    if (MwGpuMmu())
+        return STATUS_NOT_SUPPORTED;
     if (Esc->hDevice == NULL)
         return STATUS_INVALID_PARAMETER;
     alloc = MwAllocFromHandle(A, (D3DKMT_HANDLE)D->hAllocation);

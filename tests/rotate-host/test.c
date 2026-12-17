@@ -8,6 +8,10 @@
  * byte for byte. The framebuffer is 800 x 1280 with a padded pitch, the
  * TaishanPi 3M's panel; a small odd size catches what a square or a
  * multiple of the tile would hide.
+ *
+ * Then the angles against edk2's own rotated GOP, MwRotUnpoint against
+ * MwRotPoint, and touch and pointer positions on the RG Vita Pro's
+ * 1080 x 1920 panel shown upright at 90 degrees.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +82,107 @@ static void CopyBitsGeneric(const BLT_INFO *Dst, const BLT_INFO *Src, const MW_R
         }
         drow += drp;
         srow += srp;
+    }
+}
+
+/* ---- edk2's rotated GOP (edk2-rk3576, LcdGraphicsOutputBlt.c) ----
+ *
+ * LcdRotatedPixel, transcribed: the framebuffer pixel that is (X, Y) on
+ * the screen the firmware draws for a panel whose description says
+ * Rotation 90 or 270 (the Vita Pro's TD4310: 270). NativeWidth x
+ * NativeHeight is the panel's scan. panelrot_calc.h's MwPrFromFirmware
+ * says which path rotation this is; the two must agree pixel for pixel, or
+ * Windows would come up upside down relative to the firmware's menus. */
+static void UefiRotatedPixel(int Is270, unsigned NativeWidth, unsigned NativeHeight, long X, long Y,
+                             long *C, long *R)
+{
+    long off = Is270 ? Y + ((long)NativeHeight - 1 - X) * (long)NativeWidth
+                     : ((long)NativeWidth - 1 - Y) + X * (long)NativeWidth;
+    *C = off % (long)NativeWidth;
+    *R = off / (long)NativeWidth;
+}
+
+static void uefi(unsigned FwDeg, unsigned W, unsigned H)
+{
+    unsigned deg = (360u - FwDeg) % 360u, lw, lh;
+    int bad = 0;
+
+    MwRotLogicalSize(deg, W, H, &lw, &lh);
+    for (long y = 0; y < (long)lh; y++)
+        for (long x = 0; x < (long)lw; x++) {
+            long c1, r1, c2, r2;
+            UefiRotatedPixel(FwDeg == 270, W, H, x, y, &c1, &r1);
+            MwRotPoint(deg, W, H, x, y, &c2, &r2);
+            bad += c1 != c2 || r1 != r2;
+        }
+    CHECK(bad == 0, "firmware %u vs path %u on %ux%u: %d pixels differ", FwDeg, deg, W, H, bad);
+}
+
+/* MwRotUnpoint undoes MwRotPoint, every pixel both ways. */
+static void inverse(unsigned Deg, unsigned W, unsigned H)
+{
+    unsigned lw, lh;
+    int bad = 0;
+
+    MwRotLogicalSize(Deg, W, H, &lw, &lh);
+    for (long y = 0; y < (long)lh; y++)
+        for (long x = 0; x < (long)lw; x++) {
+            long c, r, x2, y2;
+            MwRotPoint(Deg, W, H, x, y, &c, &r);
+            MwRotUnpoint(Deg, W, H, c, r, &x2, &y2);
+            bad += x2 != x || y2 != y;
+        }
+    for (long r = 0; r < (long)H; r++)
+        for (long c = 0; c < (long)W; c++) {
+            long x, y, c2, r2;
+            MwRotUnpoint(Deg, W, H, c, r, &x, &y);
+            MwRotPoint(Deg, W, H, x, y, &c2, &r2);
+            bad += c2 != c || r2 != r || x < 0 || y < 0 || x >= (long)lw || y >= (long)lh;
+        }
+    CHECK(bad == 0, "deg %u fb %ux%u: %d points do not round-trip", Deg, W, H, bad);
+}
+
+/* Touch and pointer on the Vita Pro: panel 1080 x 1920, upright at 90.
+ * A digitizer that reports the panel's native axes, touched at panel pixel
+ * (c, r), lands on desktop point MwRotUnpoint(c, r); the pointer drawn
+ * there by DWM (the driver has no hardware cursor: SetPointerShape is
+ * refused) and copied by MwRotCopy must light exactly (c, r). The corners
+ * also pin down which way up the desktop is: its top-left is the panel's
+ * bottom-left in scan order, where the firmware's 270 puts its own. */
+static void touch(void)
+{
+    enum { W = 1080, H = 1920 };
+    unsigned lw, lh;
+    static unsigned fb[W * H], desk[W * H];
+    static const long pts[][2] = { { 0, 0 }, { W - 1, 0 }, { 0, H - 1 }, { W - 1, H - 1 }, { 517, 1201 }, { 3, 1917 } };
+
+    MwRotLogicalSize(90, W, H, &lw, &lh);
+    CHECK(lw == 1920 && lh == 1080, "landscape desktop is %ux%u", lw, lh);
+    for (unsigned i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+        long x, y, lit = -1;
+        int count = 0;
+        MW_ROT_RECT all = { 0, 0, (long)lw, (long)lh };
+
+        MwRotUnpoint(90, W, H, pts[i][0], pts[i][1], &x, &y);
+        memset(desk, 0, sizeof(desk));
+        memset(fb, 0, sizeof(fb));
+        desk[y * lw + x] = 0xFFFFFFFFu;                 /* the pointer's hot spot */
+        MwRotCopy(90, (unsigned char *)fb, W * 4, W, H, (const unsigned char *)desk, (long)lw * 4, 0, 0, &all);
+        for (long k = 0; k < W * H; k++)
+            if (fb[k]) {
+                count++;
+                lit = k;
+            }
+        CHECK(count == 1 && lit == pts[i][1] * W + pts[i][0],
+              "touch at panel (%ld,%ld) -> desktop (%ld,%ld) lights %d pixel(s), last %ld", pts[i][0], pts[i][1], x, y,
+              count, lit);
+    }
+    {
+        long c, r;
+        MwRotPoint(90, W, H, 0, 0, &c, &r);
+        CHECK(c == 0 && r == H - 1, "desktop top-left is panel (%ld,%ld), want (0,%d)", c, r, H - 1);
+        MwRotPoint(90, W, H, (long)lw - 1, 0, &c, &r);
+        CHECK(c == 0 && r == 0, "desktop top-right is panel (%ld,%ld), want (0,0)", c, r);
     }
 }
 
@@ -171,6 +276,16 @@ int main(void)
             }
         }
     }
+    /* The firmware's own rotations, on the Vita Pro's panel and an odd size. */
+    uefi(270, 1080, 1920);
+    uefi(90, 1080, 1920);
+    uefi(270, 37, 21);
+    uefi(90, 37, 21);
+    for (unsigned d = 0; d < 4; d++) {
+        inverse(degs[d], 37, 21);
+        inverse(degs[d], 1080, 1920);
+    }
+    touch();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

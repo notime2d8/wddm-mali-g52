@@ -54,6 +54,7 @@ typedef struct _MW_TIMING {
     mwh_u8  PHSync, PVSync;     /* 1: positive sync */
     mwh_u8  Vic;                /* CEA-861 VIC, 0 none */
     mwh_u8  Fw;
+    mwh_u8  Yuv420;             /* sent as YCbCr 4:2:0: TMDS at half the pixel clock (MwTmdsKhz) */
 } MW_TIMING;
 
 /* TMDS character rates, 8 bits per component. Up to 340 MHz without
@@ -64,7 +65,11 @@ typedef struct _MW_TIMING {
  * Max_TMDS_Character_Rate above 340 MHz (MwEdidLimitsHf). */
 #define MW_HDMI_MAX_CLOCK_KHZ   600000u
 #define MW_HDMI_TMDS14_MAX_KHZ  340000u
-#define MwHdmiScrambled(T)      ((T)->Clock > MW_HDMI_TMDS14_MAX_KHZ)
+/* The TMDS character rate of a timing at 8 bpc: the pixel clock, or half of
+ * it for YCbCr 4:2:0 (two pixels' luma and one pair of chroma per three
+ * channels' character, HDMI 2.0 7.1). */
+#define MwTmdsKhz(T)            ((T)->Yuv420 ? (T)->Clock / 2u : (T)->Clock)
+#define MwHdmiScrambled(T)      (MwTmdsKhz(T) > MW_HDMI_TMDS14_MAX_KHZ)
 #define MW_HDMI_MIN_CLOCK_KHZ   25000u
 #define MW_VP0_MAX_W            4096u
 #define MW_VP0_MAX_H            2304u
@@ -81,15 +86,16 @@ typedef struct _MW_TIMING {
 
 MW_HC_INLINE mwh_u32 MwHpdLevelFor(mwh_u32 Setting, int DsiPanel)
 {
+    (void)DsiPanel;
     if (Setting == MW_HPD_UNSET)
-        return DsiPanel ? 0u : 3u;
+        return 3u;       /* a panel boot too since 7.11.39 (run on the RG Vita Pro, December 1, 2026) */
     return Setting > 3 ? 3u : Setting;
 }
 
 MW_HC_INLINE int MwTimingEqual(const MW_TIMING *A, const MW_TIMING *B)
 {
     return A->Clock == B->Clock && A->HDisplay == B->HDisplay && A->VDisplay == B->VDisplay &&
-           A->HTotal == B->HTotal && A->VTotal == B->VTotal;
+           A->HTotal == B->HTotal && A->VTotal == B->VTotal && A->Yuv420 == B->Yuv420;
 }
 
 /* ---- CEA-861 VICs the firmware can be asked for ----
@@ -133,6 +139,10 @@ static const MW_CEA_MODE MwCeaModes[] = {
     { 98, 297000, 4096, 5116, 5204, 5500, 2160, 2168, 2178, 2250, 1 },
     { 99, 297000, 4096, 5064, 5152, 5280, 2160, 2168, 2178, 2250, 1 },
     {100, 297000, 4096, 4184, 4272, 4400, 2160, 2168, 2178, 2250, 1 },
+    /* 4096x2160 at 50 and 60 Hz, 594 MHz (CTA-861-G table 3): scrambled, and
+     * only within HdmiMaxPixels (3840x2160 by default, so not offered). */
+    {101, 594000, 4096, 5064, 5152, 5280, 2160, 2168, 2178, 2250, 1 },
+    {102, 594000, 4096, 4184, 4272, 4400, 2160, 2168, 2178, 2250, 1 },
 };
 
 MW_HC_INLINE void MwCeaTiming(const MW_CEA_MODE *C, MW_TIMING *T)
@@ -143,6 +153,7 @@ MW_HC_INLINE void MwCeaTiming(const MW_CEA_MODE *C, MW_TIMING *T)
     T->PHSync = C->Pos; T->PVSync = C->Pos;
     T->Vic = C->Vic;
     T->Fw = 0;
+    T->Yuv420 = 0;
 }
 
 /* The VIC of a timing, if it is one of the table's (a DTD of a CEA mode
@@ -194,6 +205,7 @@ MW_HC_INLINE int MwEdidDtd(const mwh_u8 *D, MW_TIMING *T)
     T->PHSync = (mwh_u8)((f & 0x02) ? 1 : 0);
     T->PVSync = (mwh_u8)((f & 0x04) ? 1 : 0);
     T->Fw = 0;
+    T->Yuv420 = 0;
     T->Vic = MwCeaVic(T);
     return 1;
 }
@@ -205,6 +217,8 @@ typedef struct _MW_SINK {
     mwh_u8 BasicAudio;      /* CEA byte 3 bit 6 (DwHdmiQpAudioSinkHasBasicAudio) */
     mwh_u8 RgbQs;           /* video capability block, QS: selectable RGB range */
     mwh_u32 HfMaxKhz;       /* HF-VSDB or HF-SCDB Max_TMDS_Character_Rate, kHz; 0 none */
+    mwh_u8 Y420Only;        /* VICs in YCbCr 4:2:0 Video Data Blocks (4:2:0 only) */
+    mwh_u8 Y420Cmdb;        /* a YCbCr 4:2:0 Capability Map: 1 for some SVDs, 2 for all */
 } MW_SINK;
 
 /* An HDMI Forum block, the HF-VSDB (vendor block, OUI C4-5D-D8) or the
@@ -225,6 +239,7 @@ MW_HC_INLINE void MwEdidSink(const mwh_u8 *E, mwh_u32 Len, MW_SINK *S)
 {
     S->IsHdmi = S->Scdc = S->BasicAudio = S->RgbQs = 0;
     S->HfMaxKhz = 0;
+    S->Y420Only = S->Y420Cmdb = 0;
     for (mwh_u32 b = 1; (b + 1) * 128 <= Len && b <= 4; b++) {
         const mwh_u8 *x = E + b * 128;
         mwh_u32 end = x[2], off;
@@ -243,6 +258,10 @@ MW_HC_INLINE void MwEdidSink(const mwh_u8 *E, mwh_u32 Len, MW_SINK *S)
                 S->RgbQs = 1;                               /* VCDB: extended tag 0 */
             if (tag == 3 && len >= 4 && d[1] == 0x03 && d[2] == 0x0C && d[3] == 0x00)
                 S->IsHdmi = 1;
+            if (tag == 7 && len >= 2 && d[1] == 0x0E)       /* Y420VDB */
+                S->Y420Only = (mwh_u8)(S->Y420Only + len - 2);
+            if (tag == 7 && len >= 2 && d[1] == 0x0F)       /* Y420CMDB */
+                S->Y420Cmdb = (mwh_u8)(len == 2 ? 2 : (S->Y420Cmdb > 1 ? 2 : 1));
             if (MwHfBlock(d, len)) {
                 if (d[6] & 0x80)
                     S->Scdc = 1;
@@ -263,7 +282,9 @@ MW_HC_INLINE int MwHdptxCanDo(mwh_u32 BitRateKbps);
  * the primary), and a TMDS rate the PHY can lock to. */
 MW_HC_INLINE int MwTimingUsable(const MW_TIMING *T, mwh_u32 MaxPixels)
 {
-    if (T->Clock < MW_HDMI_MIN_CLOCK_KHZ || T->Clock > MW_HDMI_MAX_CLOCK_KHZ)
+    /* The pixel clock within VP0's 600 MHz, the TMDS rate within the PHY's
+     * (the same for RGB; half of it for 4:2:0). */
+    if (T->Clock > MW_HDMI_MAX_CLOCK_KHZ || MwTmdsKhz(T) < MW_HDMI_MIN_CLOCK_KHZ)
         return 0;
     if (T->HDisplay == 0 || T->VDisplay == 0 || T->HDisplay > MW_VP0_MAX_W || T->VDisplay > MW_VP0_MAX_H)
         return 0;
@@ -273,7 +294,7 @@ MW_HC_INLINE int MwTimingUsable(const MW_TIMING *T, mwh_u32 MaxPixels)
         return 0;
     if (!(T->VSyncStart > T->VDisplay && T->VSyncEnd > T->VSyncStart && T->VTotal > T->VSyncEnd))
         return 0;
-    return MwHdptxCanDo(T->Clock * 10);
+    return MwHdptxCanDo(MwTmdsKhz(T) * 10);
 }
 
 /* ---- the modes to offer ----
@@ -338,26 +359,41 @@ MW_HC_INLINE mwh_u32 MwTimingFrom60(const MW_TIMING *T)
     return m > 60000u ? m - 60000u : 60000u - m;
 }
 
-MW_HC_INLINE mwh_u32 MwHdmiDefaultIndex(const MW_TIMING *M, mwh_u32 N)
+/* Allow420 0 (HdmiYuv420 1): a YCbCr 4:2:0 mode is offered but never the
+ * default, so that it is only ever set from Settings, under Windows' 15 s
+ * revert; a monitor with no saved arrangement starts in RGB. */
+MW_HC_INLINE mwh_u32 MwHdmiDefaultIndexEx(const MW_TIMING *M, mwh_u32 N, int Allow420)
 {
-    mwh_u32 best = 0;
+    mwh_u32 best = N;
 
-    for (mwh_u32 i = 1; i < N; i++) {
-        unsigned long long a = (unsigned long long)M[i].HDisplay * M[i].VDisplay;
-        unsigned long long b = (unsigned long long)M[best].HDisplay * M[best].VDisplay;
+    for (mwh_u32 i = 0; i < N; i++) {
+        unsigned long long a, b;
+        if (M[i].Yuv420 && !Allow420)
+            continue;
+        if (best == N) {
+            best = i;
+            continue;
+        }
+        a = (unsigned long long)M[i].HDisplay * M[i].VDisplay;
+        b = (unsigned long long)M[best].HDisplay * M[best].VDisplay;
         if (a > b)
             best = i;
         else if (M[i].HDisplay == M[best].HDisplay && M[i].VDisplay == M[best].VDisplay &&
                  MwTimingFrom60(&M[i]) < MwTimingFrom60(&M[best]))
             best = i;
     }
-    return best;
+    return best == N ? 0 : best;
+}
+
+MW_HC_INLINE mwh_u32 MwHdmiDefaultIndex(const MW_TIMING *M, mwh_u32 N)
+{
+    return MwHdmiDefaultIndexEx(M, N, 0);
 }
 
 /* The default first, the others in their order. */
-MW_HC_INLINE void MwHdmiDefaultFirst(MW_TIMING *M, mwh_u32 N)
+MW_HC_INLINE void MwHdmiDefaultFirstEx(MW_TIMING *M, mwh_u32 N, int Allow420)
 {
-    mwh_u32 i = N > 1 ? MwHdmiDefaultIndex(M, N) : 0;
+    mwh_u32 i = N > 1 ? MwHdmiDefaultIndexEx(M, N, Allow420) : 0;
     MW_TIMING t;
 
     if (i == 0)
@@ -366,6 +402,11 @@ MW_HC_INLINE void MwHdmiDefaultFirst(MW_TIMING *M, mwh_u32 N)
     for (; i > 0; i--)
         M[i] = M[i - 1];
     M[0] = t;
+}
+
+MW_HC_INLINE void MwHdmiDefaultFirst(MW_TIMING *M, mwh_u32 N)
+{
+    MwHdmiDefaultFirstEx(M, N, 0);
 }
 
 /* What the EDID limits: the TMDS clock (the HDMI VSDB's Max_TMDS_Clock when
@@ -500,6 +541,7 @@ MW_HC_INLINE void MwDmtTiming(const MW_DMT_MODE *D, MW_TIMING *T)
     T->VDisplay = D->V; T->VSyncStart = D->VSs; T->VSyncEnd = D->VSe; T->VTotal = D->Vt;
     T->PHSync = D->PH; T->PVSync = D->PV;
     T->Fw = 0;
+    T->Yuv420 = 0;
     T->Vic = MwCeaVic(T);
 }
 
@@ -550,6 +592,7 @@ MW_HC_INLINE int MwCvtRb(mwh_u32 H, mwh_u32 V, mwh_u32 Hz, MW_TIMING *T)
     T->PHSync = 1;
     T->PVSync = 0;
     T->Fw = 0;
+    T->Yuv420 = 0;
     T->Vic = 0;
     return 1;
 }
@@ -579,6 +622,7 @@ MW_HC_INLINE int MwDisplayIdTiming(const mwh_u8 *D, int Type7, MW_TIMING *T)
     T->PHSync = (mwh_u8)(D[9] >> 7);
     T->PVSync = (mwh_u8)(D[17] >> 7);
     T->Fw = 0;
+    T->Yuv420 = 0;
     T->Vic = MwCeaVic(T);
     return 1;
 }
@@ -606,7 +650,7 @@ MW_HC_INLINE int MwKnownTiming(const MW_TIMING *Fw, MW_TIMING *Out)
 MW_HC_INLINE void MwModeAdd(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, const MW_TIMING *T, mwh_u32 MaxPixels,
                             const MW_EDID_LIMITS *L)
 {
-    if (*N >= Max || T->Clock > L->MaxClock || !MwTimingUsable(T, MaxPixels))
+    if (*N >= Max || MwTmdsKhz(T) > L->MaxClock || !MwTimingUsable(T, MaxPixels))
         return;
     for (mwh_u32 i = 0; i < *N; i++)
         if (MwTimingSameMode(&Out[i], T))
@@ -614,19 +658,56 @@ MW_HC_INLINE void MwModeAdd(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, const MW_TI
     Out[(*N)++] = *T;
 }
 
-MW_HC_INLINE void MwCeaAdd(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, mwh_u32 Vic, mwh_u32 MaxPixels,
-                           const MW_EDID_LIMITS *L, int Frac)
+/* ---- YCbCr 4:2:0 (HdmiYuv420) ----
+ *
+ * A TV whose HDMI input runs in its "standard" format (Hisense, LG, Samsung
+ * and Sony all ship it so) lists 4K at 50 and 60 Hz only for YCbCr 4:2:0:
+ * the VICs in a YCbCr 4:2:0 Video Data Block (extended tag 14), and a
+ * Max_TMDS_Character_Rate of 340 MHz or none, so 594 MHz RGB is refused.
+ * 4:2:0 halves the TMDS rate: 4K60 at 297 MHz, no scrambling. A VIC in the
+ * 4:2:0 Capability Map (extended tag 15) takes both; it is sent as RGB when
+ * that fits, else as 4:2:0. As Linux (drm_edid.c, dw_hdmi_qp + VOP2
+ * ROCKCHIP_OUT_MODE_YUV420): only CTA VICs, never above 340 MHz TMDS. */
+#define MW_Y420_NO      0       /* RGB only */
+#define MW_Y420_ALSO    1       /* RGB, else 4:2:0 (Y420CMDB) */
+#define MW_Y420_ONLY    2       /* 4:2:0 only (Y420VDB) */
+
+/* MwHdmiModesHf's Flags: bit 0 above 340 MHz with scrambling
+ * (HdmiScrambling), bit 1 4:2:0 modes (HdmiYuv420). */
+#define MW_MODES_SCRAMBLE       1
+#define MW_MODES_Y420           2
+
+MW_HC_INLINE void MwModeAddFmt(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, const MW_TIMING *T, mwh_u32 MaxPixels,
+                               const MW_EDID_LIMITS *L, int Y420)
+{
+    MW_TIMING t = *T;
+
+    t.Yuv420 = 0;
+    if (Y420 == MW_Y420_NO ||
+        (Y420 == MW_Y420_ALSO && t.Clock <= L->MaxClock && MwTimingUsable(&t, MaxPixels))) {
+        MwModeAdd(Out, N, Max, &t, MaxPixels, L);
+        return;
+    }
+    t.Yuv420 = 1;
+    if (t.Vic != 0 && MwTmdsKhz(&t) <= MW_HDMI_TMDS14_MAX_KHZ)
+        MwModeAdd(Out, N, Max, &t, MaxPixels, L);
+}
+
+MW_HC_INLINE void MwCeaAddFmt(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, mwh_u32 Vic, mwh_u32 MaxPixels,
+                              const MW_EDID_LIMITS *L, int Frac, int Y420)
 {
     MW_TIMING t;
 
     if (Vic == 3) Vic = 2;      /* 16:9 of the same timing */
     if (Vic == 18) Vic = 17;
+    if (Vic >= 103 && Vic <= 107)
+        Vic -= 10;              /* 3840x2160 64:27: the timings of 93..97 */
     for (unsigned i = 0; i < sizeof(MwCeaModes) / sizeof(MwCeaModes[0]); i++) {
         mwh_u32 hz, mhz;
         if (MwCeaModes[i].Vic != Vic)
             continue;
         MwCeaTiming(&MwCeaModes[i], &t);
-        MwModeAdd(Out, N, Max, &t, MaxPixels, L);
+        MwModeAddFmt(Out, N, Max, &t, MaxPixels, L, Y420);
         mhz = MwTimingMilliHz(&t);
         hz = (mhz + 500) / 1000;
         if (Frac && (hz == 24 || hz == 30 || hz == 60 || hz == 120)) {
@@ -637,21 +718,36 @@ MW_HC_INLINE void MwCeaAdd(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, mwh_u32 Vic,
                 t.Clock = (mwh_u32)(((unsigned long long)t.Clock * 1000ull + 500ull) / 1001ull);
             else
                 t.Clock = (mwh_u32)(((unsigned long long)t.Clock * 1001ull + 500ull) / 1000ull);
-            MwModeAdd(Out, N, Max, &t, MaxPixels, L);
+            MwModeAddFmt(Out, N, Max, &t, MaxPixels, L, Y420);
         }
         return;
     }
 }
 
-/* Hf: modes above 340 MHz for a sink that takes scrambling (HdmiScrambling). */
+MW_HC_INLINE void MwCeaAdd(MW_TIMING *Out, mwh_u32 *N, mwh_u32 Max, mwh_u32 Vic, mwh_u32 MaxPixels,
+                           const MW_EDID_LIMITS *L, int Frac)
+{
+    MwCeaAddFmt(Out, N, Max, Vic, MaxPixels, L, Frac, MW_Y420_NO);
+}
+
+/* An SVD's VIC: 1..64 with the native bit (129..192), else the 8-bit VIC. */
+MW_HC_INLINE mwh_u32 MwSvdVic(mwh_u32 Svd)
+{
+    return (Svd >= 129 && Svd <= 192) ? (Svd & 0x7F) : Svd;
+}
+
+/* Flags: MW_MODES_SCRAMBLE, modes above 340 MHz for a sink that takes
+ * scrambling (HdmiScrambling); MW_MODES_Y420, YCbCr 4:2:0 modes for the
+ * VICs a sink takes only so, or not as RGB within its limits (HdmiYuv420). */
 MW_HC_INLINE mwh_u32 MwHdmiModesHf(const mwh_u8 *E, mwh_u32 Len, mwh_u32 MaxPixels,
-                                   MW_TIMING *Out, mwh_u32 Max, int Hf)
+                                   MW_TIMING *Out, mwh_u32 Max, int Flags)
 {
     mwh_u32 n = 0;
     MW_TIMING t;
     MW_EDID_LIMITS lim;
+    int y420 = (Flags & MW_MODES_Y420) != 0;
 
-    MwEdidLimitsHf(E, Len, &lim, Hf);
+    MwEdidLimitsHf(E, Len, &lim, Flags & MW_MODES_SCRAMBLE);
     if (Len >= 128) {
         /* 1. detailed timings */
         for (mwh_u32 b = 0; (b + 1) * 128 <= Len && b <= 4; b++) {
@@ -678,24 +774,42 @@ MW_HC_INLINE mwh_u32 MwHdmiModesHf(const mwh_u8 *E, mwh_u32 Len, mwh_u32 MaxPixe
                 }
             }
         }
-        /* 2. CTA-861 short video descriptors */
+        /* 2. CTA-861 short video descriptors; with MW_MODES_Y420 also the
+         * YCbCr 4:2:0 Video Data Block's, and the Capability Map's bit for
+         * each SVD of this extension, counted across its Video Data Blocks
+         * (no bitmap: every SVD). */
         for (mwh_u32 b = 1; (b + 1) * 128 <= Len && b <= 4; b++) {
             const mwh_u8 *x = E + b * 128;
-            mwh_u32 end = x[2];
+            const mwh_u8 *cmdb = 0;
+            mwh_u32 end = x[2], cmdbLen = 0, idx = 0;
             if (x[0] != 0x02 || x[1] < 3 || end > 127)
                 continue;
+            for (mwh_u32 off = 4; off < end && y420;) {
+                const mwh_u8 *d = x + off;
+                mwh_u32 len = 1u + (d[0] & 0x1F);
+                if (off + len > end)
+                    break;
+                if ((d[0] >> 5) == 7 && len >= 2 && d[1] == 0x0F) {
+                    cmdb = d + 2;
+                    cmdbLen = len - 2;
+                }
+                off += len;
+            }
             for (mwh_u32 off = 4; off < end;) {
                 const mwh_u8 *d = x + off;
                 mwh_u32 len = 1u + (d[0] & 0x1F), tag = d[0] >> 5;
                 if (off + len > end)
                     break;
                 if (tag == 2)
-                    for (mwh_u32 k = 1; k < len; k++) {
-                        mwh_u32 svd = d[k];
-                        /* 1..64 with the native bit (129..192), else the 8-bit VIC */
-                        mwh_u32 vic = (svd >= 129 && svd <= 192) ? (svd & 0x7F) : svd;
-                        MwCeaAdd(Out, &n, Max, vic, MaxPixels, &lim, 1);
+                    for (mwh_u32 k = 1; k < len; k++, idx++) {
+                        int also = cmdb != 0 && (cmdbLen == 0 ||
+                                                 (idx / 8 < cmdbLen && ((cmdb[idx / 8] >> (idx % 8)) & 1)));
+                        MwCeaAddFmt(Out, &n, Max, MwSvdVic(d[k]), MaxPixels, &lim, 1,
+                                    also ? MW_Y420_ALSO : MW_Y420_NO);
                     }
+                if (tag == 7 && len >= 2 && d[1] == 0x0E && y420)
+                    for (mwh_u32 k = 2; k < len; k++)
+                        MwCeaAddFmt(Out, &n, Max, MwSvdVic(d[k]), MaxPixels, &lim, 1, MW_Y420_ONLY);
                 off += len;
             }
         }
@@ -751,6 +865,211 @@ MW_HC_INLINE mwh_u32 MwHdmiModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 MaxPixels
                                  MW_TIMING *Out, mwh_u32 Max)
 {
     return MwHdmiModesHf(E, Len, MaxPixels, Out, Max, 0);
+}
+
+/* ---- the EDID Windows is given (QueryDeviceDescriptor, HdmiWinEdid) ----
+ *
+ * Windows lists a refresh rate in Settings only when its own idea of the
+ * monitor, built from the EDID it reads through QueryDeviceDescriptor,
+ * admits the timing as well as our target mode set. A TV input in its
+ * standard HDMI format says 4K50/60 only in a YCbCr 4:2:0 Video Data Block,
+ * with an HDMI VSDB Max_TMDS_Clock of 300 MHz and often a range limits
+ * descriptor that stops at 300 MHz: read so, 3840x2160 at 50/60 Hz is a
+ * 594 MHz RGB timing the monitor cannot take, and a WDDM 2.0 driver has no
+ * way to say "as 4:2:0" (D3DKMDT_WIRE_FORMAT_AND_PREFERENCE is 2.2+). On
+ * the Vita (December 10, 2026: Hisense, standard format) the driver's list
+ * had 4K60/59.94/50 as 4:2:0 in both the monitor and the target mode sets
+ * and Settings still stopped at 30 Hz.
+ *
+ * So for a list with modes beyond what the EDID says as RGB (4:2:0 ones,
+ * and RGB above 340 MHz, scrambled), Windows gets a copy of the EDID in
+ * which only these say otherwise, each raised to just cover those modes:
+ * - the range limits descriptor's maximum pixel clock, horizontal and
+ *   vertical rates;
+ * - a YCbCr 4:2:0 Video Data Block becomes an ordinary Video Data Block
+ *   (its first VIC twice, the extended tag's byte), unless it comes before
+ *   another Video Data Block of the same extension that a 4:2:0 Capability
+ *   Map counts SVDs across;
+ * - with Allow420Default 0 (HdmiYuv420 1), a first detailed timing (the
+ *   EDID's preferred one) that the driver sends only as 4:2:0 is replaced
+ *   by the driver's RGB mode of that size with the highest refresh (else
+ *   its default, M[0]): 4:2:0 is offered, never chosen for the user.
+ * The checksums of the blocks changed are made right. Nothing else changes
+ * (identity, audio, colorimetry, the VSDB's Max_TMDS_Clock: Windows listed
+ * the AOC Q27B3S2's 2560x1440 at 100 Hz, 398 MHz, with a VSDB of 340 MHz
+ * and a range limit of 600 MHz, on the TaishanPi 3M), and a list with no such mode (an RGB TV
+ * at 340 MHz or less, or HdmiYuv420 0 with no scrambled mode) gets the EDID
+ * as read. The driver's own parsing always uses the EDID as read. Returns
+ * MW_WEDID_* for what changed, 0 for an unchanged copy. */
+#define MW_WEDID_RANGE_CLOCK    0x01u
+#define MW_WEDID_RANGE_FREQ     0x02u
+#define MW_WEDID_Y420VDB        0x04u
+#define MW_WEDID_DTD1           0x08u
+
+MW_HC_INLINE void MwEdidBlockChecksum(mwh_u8 *B)
+{
+    mwh_u8 s = 0;
+    for (int i = 0; i < 127; i++)
+        s = (mwh_u8)(s + B[i]);
+    B[127] = (mwh_u8)(0x100u - s);
+}
+
+/* An 18-byte detailed timing from T, keeping D's image size and borders
+ * (bytes 12-16); progressive, digital separate sync. 0 when T does not fit
+ * the fields (D unchanged). */
+MW_HC_INLINE int MwDtdPut(mwh_u8 *D, const MW_TIMING *T)
+{
+    mwh_u32 hb = (mwh_u32)T->HTotal - T->HDisplay, vb = (mwh_u32)T->VTotal - T->VDisplay;
+    mwh_u32 hfp = (mwh_u32)T->HSyncStart - T->HDisplay, hsw = (mwh_u32)T->HSyncEnd - T->HSyncStart;
+    mwh_u32 vfp = (mwh_u32)T->VSyncStart - T->VDisplay, vsw = (mwh_u32)T->VSyncEnd - T->VSyncStart;
+    mwh_u32 c = T->Clock / 10;
+
+    if (T->Fw || T->HTotal <= T->HDisplay || T->VTotal <= T->VDisplay || T->HSyncStart < T->HDisplay ||
+        T->HSyncEnd < T->HSyncStart || T->VSyncStart < T->VDisplay || T->VSyncEnd < T->VSyncStart)
+        return 0;
+    if (c == 0 || c > 0xFFFF || T->HDisplay > 4095 || T->VDisplay > 4095 || hb > 4095 || vb > 4095 ||
+        hfp > 1023 || hsw > 1023 || vfp > 63 || vsw > 63 || hfp + hsw >= hb || vfp + vsw >= vb)
+        return 0;
+    D[0] = (mwh_u8)(c & 0xFF);
+    D[1] = (mwh_u8)(c >> 8);
+    D[2] = (mwh_u8)(T->HDisplay & 0xFF);
+    D[3] = (mwh_u8)(hb & 0xFF);
+    D[4] = (mwh_u8)(((T->HDisplay >> 8) << 4) | (hb >> 8));
+    D[5] = (mwh_u8)(T->VDisplay & 0xFF);
+    D[6] = (mwh_u8)(vb & 0xFF);
+    D[7] = (mwh_u8)(((T->VDisplay >> 8) << 4) | (vb >> 8));
+    D[8] = (mwh_u8)(hfp & 0xFF);
+    D[9] = (mwh_u8)(hsw & 0xFF);
+    D[10] = (mwh_u8)(((vfp & 0xF) << 4) | (vsw & 0xF));
+    D[11] = (mwh_u8)(((hfp >> 8) << 6) | ((hsw >> 8) << 4) | ((vfp >> 4) << 2) | (vsw >> 4));
+    D[17] = (mwh_u8)(0x18 | (T->PVSync ? 0x04 : 0) | (T->PHSync ? 0x02 : 0));
+    return 1;
+}
+
+MW_HC_INLINE mwh_u32 MwEdidForWindows(const mwh_u8 *E, mwh_u32 Len, const MW_TIMING *M, mwh_u32 N,
+                                      int Allow420Default, mwh_u8 *Out)
+{
+    mwh_u32 maxClk = 0, maxH = 0, maxV = 0, fix = 0, dirty = 0;
+    int any420 = 0;
+    MW_TIMING t;
+
+    for (mwh_u32 i = 0; i < Len; i++)
+        Out[i] = E[i];
+    if (E == 0 || Len < 128)
+        return 0;
+    for (mwh_u32 i = 0; i < N; i++) {
+        mwh_u32 h, v;
+        if (M[i].Fw || !(M[i].Yuv420 || MwHdmiScrambled(&M[i])) || M[i].HTotal == 0)
+            continue;
+        any420 |= M[i].Yuv420 != 0;
+        h = (M[i].Clock + M[i].HTotal - 1) / M[i].HTotal;
+        v = (MwTimingMilliHz(&M[i]) + 999) / 1000;
+        if (M[i].Clock > maxClk) maxClk = M[i].Clock;
+        if (h > maxH) maxH = h;
+        if (v > maxV) maxV = v;
+    }
+    if (maxClk == 0)
+        return 0;
+    if (maxH > 255) maxH = 255;
+    if (maxV > 255) maxV = 255;
+
+    /* The range limits descriptor (base block). EDID 1.4's +255 offsets
+     * (byte 4) already put a maximum above anything here. */
+    for (mwh_u32 o = 54; o + 18 <= 126; o += 18) {
+        mwh_u8 *d = Out + o, f;
+        mwh_u32 c;
+        if (d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0xFD)
+            continue;
+        f = (mwh_u8)(Out[18] == 1 && Out[19] >= 4 ? d[4] : 0);
+        if (!(f & 0x02) && d[6] < maxV) {
+            d[6] = (mwh_u8)maxV;
+            fix |= MW_WEDID_RANGE_FREQ;
+        }
+        if (!(f & 0x08) && d[8] < maxH) {
+            d[8] = (mwh_u8)maxH;
+            fix |= MW_WEDID_RANGE_FREQ;
+        }
+        c = (maxClk + 9999) / 10000;
+        if (d[9] != 0 && d[9] < c) {
+            d[9] = (mwh_u8)(c > 255 ? 255 : c);
+            fix |= MW_WEDID_RANGE_CLOCK;
+        }
+        dirty |= fix ? 1u : 0u;
+        break;
+    }
+
+    /* CTA-861 extensions. */
+    for (mwh_u32 b = 1; (b + 1) * 128 <= Len && b <= 4; b++) {
+        mwh_u8 *x = Out + b * 128;
+        mwh_u32 end = x[2], cmdb = 0, before = fix;
+        if (x[0] != 0x02 || x[1] < 3 || end > 127)
+            continue;
+        for (mwh_u32 off = 4; off < end;) {
+            const mwh_u8 *d = x + off;
+            mwh_u32 len = 1u + (d[0] & 0x1F);
+            if (off + len > end)
+                break;
+            if ((d[0] >> 5) == 7 && len >= 2 && d[1] == 0x0F)
+                cmdb = 1;
+            off += len;
+        }
+        for (mwh_u32 off = 4; off < end;) {
+            mwh_u8 *d = x + off;
+            mwh_u32 len = 1u + (d[0] & 0x1F), tag = d[0] >> 5;
+            if (off + len > end)
+                break;
+            if (any420 && tag == 7 && len >= 3 && d[1] == 0x0E) {
+                int later = 0;
+                for (mwh_u32 o2 = off + len; o2 < end;) {
+                    mwh_u32 l2 = 1u + (x[o2] & 0x1F);
+                    if (o2 + l2 > end)
+                        break;
+                    if ((x[o2] >> 5) == 2)
+                        later = 1;
+                    o2 += l2;
+                }
+                if (!(later && cmdb)) {
+                    d[0] = (mwh_u8)((2u << 5) | (len - 1));
+                    d[1] = d[2];
+                    fix |= MW_WEDID_Y420VDB;
+                }
+            }
+            off += len;
+        }
+        if (fix != before)
+            dirty |= 1u << b;
+    }
+
+    /* The preferred timing: never one the driver sends only as 4:2:0
+     * unless 4:2:0 may be the default. */
+    if (!Allow420Default && any420 && MwEdidDtd(Out + 54, &t)) {
+        int only420 = 0, rgb = 0;
+        const MW_TIMING *r = 0;
+        for (mwh_u32 i = 0; i < N; i++)
+            if (MwTimingSameMode(&M[i], &t)) {
+                if (M[i].Yuv420)
+                    only420 = 1;
+                else
+                    rgb = 1;
+            }
+        if (only420 && !rgb) {
+            for (mwh_u32 i = 0; i < N; i++)
+                if (!M[i].Yuv420 && !M[i].Fw && M[i].HDisplay == t.HDisplay && M[i].VDisplay == t.VDisplay &&
+                    (r == 0 || MwTimingMilliHz(&M[i]) > MwTimingMilliHz(r)))
+                    r = &M[i];
+            if (r == 0 && N != 0 && !M[0].Yuv420 && !M[0].Fw)
+                r = &M[0];
+            if (r != 0 && MwDtdPut(Out + 54, r)) {
+                fix |= MW_WEDID_DTD1;
+                dirty |= 1u;
+            }
+        }
+    }
+
+    for (mwh_u32 b = 0; b <= 4 && (b + 1) * 128 <= Len; b++)
+        if (dirty & (1u << b))
+            MwEdidBlockChecksum(Out + b * 128);
+    return fix;
 }
 
 /* ---- the HDPTX PHY's ROPLL (PhyRockchipSamsungHdptxHdmi.c) ---- */
@@ -902,6 +1221,25 @@ MW_HC_INLINE int MwHdptxCanDo(mwh_u32 BitRateKbps)
 #define MW_IF_MUX(vp)           ((unsigned)(vp) << 2)
 #define MW_IF_PIN_POL(v)        ((unsigned)(v) << 4)
 #define MW_IF_CFG_DONE_IMD      (1u << 31)
+/* YCbCr 4:2:0 on VP0 (mainline rk3576_set_intf_mux and
+ * vop2_crtc_atomic_enable for ROCKCHIP_OUT_MODE_YUV420, linux 7.4-rc6):
+ * OUT_MODE 14, POST_DSP_OUT_R2Y, PRE_DITHER_DOWN_EN (every mode but AAAA);
+ * the interface on dclk_out (DCLK_SEL_OUT), dclk = pixel clock / 2 (the
+ * PHY's 4:2:0 TMDS rate), dclk_core = dclk (CORE_DIV 0), dclk_out = dclk / 2
+ * (OUT_DIV 1); the overlay in YUV (RK3576_OVL_CTRL YUV_MODE), the window
+ * converting its RGB with BT.709 limited range (SMART_CTRL0 R2Y_EN,
+ * CSC_MODE 1), the background YCbCr black (DSP_BG 10-bit Cr, Y, Cb =
+ * 512, 64, 512). */
+#define MW_VP_OUT_MODE_YUV420   14u
+#define MW_VP_POST_DSP_OUT_R2Y  (1u << 15)
+#define MW_VP_PRE_DITHER_DOWN   (1u << 16)
+#define MW_IF_DCLK_SEL_OUT      (1u << 21)
+#define MW_VP_CLK_OUT_DIV2      (1u << 2)
+#define MW_VP_BG_YUV_BLACK      ((512u << 20) | (64u << 10) | 512u)
+#define MW_OVL_YUV_MODE         1u
+#define MW_ESMART_CTRL0_CSC     0xFu            /* Y2R_EN, R2Y_EN, CSC_MODE */
+#define MW_ESMART_CTRL0_R2Y709  ((1u << 1) | (1u << 2))
+#define MW_GRF_COLOR_YUV420     (3u << 4)        /* VO0_GRF_SOC_CON8 COLOR_FORMAT */
 
 typedef struct _MW_VP_REGS {
     mwh_u32 DspCtrl;            /* VP_DSP_CTRL, STANDBY clear */
@@ -911,6 +1249,7 @@ typedef struct _MW_VP_REGS {
     mwh_u32 LineFlag;
     mwh_u32 ClkCtrl;            /* VP0_CLK_CTRL: dclk_core / 2, dclk_out / 1 */
     mwh_u32 IfCtrl;             /* HDMI0_IF_CTRL or MIPI0_IF_CTRL */
+    mwh_u32 Yuv420;             /* YCbCr 4:2:0 out of VP0: the overlay, window CSC and DSP_BG too */
 } MW_VP_REGS;
 
 /* VP0 only, progressive, RGB888 bus, no overscan: the values Vop2Init and
@@ -963,6 +1302,13 @@ MW_HC_INLINE void MwVpRegsPort(const MW_TIMING *T, int Dsi, unsigned Vp, MW_VP_R
     pol = Dsi ? 3u : ((T->PHSync ? 1u : 0u) | (T->PVSync ? 2u : 0u));
     R->IfCtrl = MW_IF_EN | MW_IF_CLK_OUT_EN | MW_IF_CFG_DONE_IMD | MW_IF_MUX(Vp & 3) | MW_IF_PIN_POL(pol) |
                 (Vp != 0 ? MW_IF_PCLK_DIV : 0u);
+    R->Yuv420 = 0;
+    if (T->Yuv420 && !Dsi && Vp == 0) {
+        R->Yuv420 = 1;
+        R->DspCtrl = MW_VP_OUT_MODE_YUV420 | MW_VP_POST_DSP_OUT_R2Y | MW_VP_PRE_DITHER_DOWN;
+        R->IfCtrl |= MW_IF_DCLK_SEL_OUT;
+        R->ClkCtrl = MW_VP_CLK_OUT_DIV2;
+    }
 }
 
 /* ---- InfoFrames (DwHdmiQpLib.c) ---- */
@@ -971,7 +1317,8 @@ MW_HC_INLINE void MwVpRegsPort(const MW_TIMING *T, int Dsi, unsigned Vp, MW_VP_R
  * (version and length in bits 15:8 and 23:16), W[1..4] = CONTENTS1..4
  * (checksum, PB1..PB13). The VIC is 0 for modes above 64 unless the sink
  * is HDMI 2.0, and for a 4K mode that has an HDMI VIC (HdmiConfigInfoframes);
- * Q is full range only for a QS sink. */
+ * Q is full range only for a QS sink. A 4:2:0 mode: Y = 3 (YCbCr 4:2:0),
+ * C = 2 (BT.709), Q 0 and YQ 0 (limited range, the window's CSC_MODE). */
 MW_HC_INLINE void MwAviInfoframe(const MW_TIMING *T, mwh_u8 Vic, int RgbQs, mwh_u32 W[5])
 {
     mwh_u8 b[17] = { 0 };
@@ -987,8 +1334,12 @@ MW_HC_INLINE void MwAviInfoframe(const MW_TIMING *T, mwh_u8 Vic, int RgbQs, mwh_
     else if ((mwh_u32)T->HDisplay * 3 == (mwh_u32)T->VDisplay * 4)
         b[5] = (mwh_u8)(b[5] | 0x10);
     b[7] = Vic;
-    if (RgbQs)
+    if (T->Yuv420) {
+        b[4] = (mwh_u8)(b[4] | (3u << 5));
+        b[5] = (mwh_u8)(b[5] | (2u << 6));
+    } else if (RgbQs) {
         b[6] = 0x2 << 2;
+    }
     for (int i = 0; i < 17; i++)
         sum = (mwh_u8)(sum + b[i]);
     b[3] = (mwh_u8)(256 - sum);

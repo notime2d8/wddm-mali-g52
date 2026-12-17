@@ -27,6 +27,12 @@
  * adapter: set at the end of a successful StartDevice, cleared before the
  * TSADC and CRU mappings go away (MwAdapterStop) and at RemoveDevice. With
  * no adapter, the set has no instance.
+ *
+ * The same busy time also goes to other kernel drivers through the callback
+ * object \Callback\VitaGpuBusy (the RG Vita Pro's vitacpufreq scales the
+ * GPU clock with it): the asker notifies with a VITA_GPU_BUSY, and the
+ * routine registered here fills it in. Registered while an adapter is
+ * started; ExUnregisterCallback waits for a call that is running.
  */
 #include "maliwddm.h"
 #include "wddm2.h"
@@ -71,7 +77,9 @@ static void Values(MW_ADAPTER *A, MW_PCW_GPU_VALUES *V)
 {
     long mc = 0;
     int valid = MwGpuTempMilliC(A, &mc);
-    ULONG64 ticks = A->SlotTicks[0] + A->SlotTicks[1];
+    /* Time a chain ran on either slot, counted once when both did
+     * (JobSlotOverlap); with one chain at a time the sum of SlotTicks. */
+    ULONG64 ticks = A->Busy.Busy;
 
     RtlZeroMemory(V, sizeof(*V));
     V->TemperatureC = (ULONG)MwPcwTempC(valid, mc);
@@ -106,6 +114,65 @@ static NTSTATUS NTAPI PcwCallback(PCW_CALLBACK_TYPE Type, PPCW_CALLBACK_INFORMAT
     return st;
 }
 
+/* What an asker passes as Argument1 of ExNotifyCallback (vitacpufreq's
+ * driver.c has the same structure). */
+typedef struct _VITA_GPU_BUSY {
+    ULONG Version;          /* in: 1 */
+    ULONG Valid;            /* out: 1 once filled in */
+    ULONGLONG Busy100ns;    /* out: job chains on the GPU since the adapter started */
+} VITA_GPU_BUSY;
+
+static PCALLBACK_OBJECT MwBusyObject;
+static PVOID MwBusyRegistration;
+
+/* At the asker's IRQL (PASSIVE or DISPATCH). The busy ticks are written
+ * at interrupt level; a 64-bit read is whole on ARM64. Never more than
+ * the time that passed, also with two slots running (JobSlotOverlap). */
+static VOID MwBusyCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    MW_ADAPTER *a = Context;
+    VITA_GPU_BUSY *q = Argument1;
+
+    UNREFERENCED_PARAMETER(Argument2);
+    if (a == NULL || q == NULL || q->Version != 1)
+        return;
+    q->Busy100ns = MwPcwTicksTo100ns(a->Busy.Busy, a->PerfHz);
+    q->Valid = 1;
+}
+
+static void MwBusyAttach(MW_ADAPTER *A)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Callback\\VitaGpuBusy");
+    OBJECT_ATTRIBUTES oa;
+    NTSTATUS st;
+
+    if (MwBusyRegistration != NULL)
+        return;
+    /* OBJ_PERMANENT: without it the name goes with ExCreateCallback's own
+     * handle, and the other driver makes a second object (2758 did). */
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    st = ExCreateCallback(&MwBusyObject, &oa, TRUE, TRUE);
+    if (NT_SUCCESS(st)) {
+        MwBusyRegistration = ExRegisterCallback(MwBusyObject, MwBusyCallback, A);
+        if (MwBusyRegistration == NULL) {
+            ObDereferenceObject(MwBusyObject);
+            MwBusyObject = NULL;
+            st = STATUS_UNSUCCESSFUL;
+        }
+    }
+    MwLog(A, L"GpuBusyCallback", (ULONG)st);
+}
+
+static void MwBusyDetach(void)
+{
+    if (MwBusyRegistration != NULL) {
+        ExUnregisterCallback(MwBusyRegistration);
+        MwBusyRegistration = NULL;
+        ObDereferenceObject(MwBusyObject);
+        MwBusyObject = NULL;
+    }
+}
+
 /* DriverEntry. */
 void MwPcwInit(void)
 {
@@ -128,6 +195,7 @@ void MwPcwExit(void)
 void MwPcwAttach(MW_ADAPTER *A)
 {
     MwLog(A, L"PcwRegister", (ULONG)MwPcwStatus);
+    MwBusyAttach(A);
     if (!MwPcwRegistered)
         return;
     ExAcquireFastMutex(&MwPcwLock);
@@ -139,6 +207,7 @@ void MwPcwAttach(MW_ADAPTER *A)
  * Waits for a callback that is reading this adapter. */
 void MwPcwDetach(MW_ADAPTER *A)
 {
+    MwBusyDetach();
     if (!MwPcwRegistered)
         return;
     ExAcquireFastMutex(&MwPcwLock);

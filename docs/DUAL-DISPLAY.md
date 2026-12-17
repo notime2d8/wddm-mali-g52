@@ -7,6 +7,22 @@ Off by default; CI only (not run on the board). Board test:
 (`MwHdmiPanelToVp2`, `MwHdmiVp2Park`), the end of `hpd.c`, `scanout.c`
 (`MwScan2*`), `command.c`. No firmware change.
 
+## Boards
+
+| Board | Panel (firmware framebuffer) | Its second port | Why |
+|---|---|---|---|
+| TaishanPi 3M | 800x1280, 71 MHz (CPLL / 15) | VP2 | The vendor 6.1 kernel's register dump. |
+| Anbernic RG Vita Pro | 1080x1920 TD4310, 140.02 MHz (CPLL / 8 = 125 MHz, as the firmware) | VP1 | The vendor kernel's `dsi_in_vp1` (rk3576-rg-vita-pro.dts); vendor VP2 is at most 1920 wide, mainline's 1920x1080. |
+
+The board is known by the firmware's DSI framebuffer size (hpd.c
+`KnownPanel`, trace `Hpd_Panel`); `HdmiExtendPort` overrides the port.
+Everything below says VP2 for the second port; on the Vita Pro read VP1:
+VP1's registers (0xD00, interrupts 0xB4/0xBC, line flag 0x74, CFG_DONE
+0x00028002), dclk_vp1_src (CLKSEL_CON146, gates GATE_CON61 bit 11 and
+GATE_CON62 bit 0), Esmart1 at layer id 2, MIPI0_IF_CTRL 0x80100037 (MUX
+1, PCLK_DIV: VP1 is a one-pixel-per-clock port like VP2). `tests/dual-host`
+checks those values (`test_vita_vp1`). Not run on the Vita Pro.
+
 ## Turning it on
 
 `HdmiExtend` 1 takes effect on a DSI boot with `HdmiHpd` 3, which a DSI
@@ -53,6 +69,37 @@ offers. Each source has its own framebuffer and window; the emulated
 vsync notifies each active target. A UMD-created primary's source is
 decided by its size (`MwDualSourceOf`).
 
+## The panel at home on VP1 (RG Vita Pro firmware `PanelVp1`)
+
+From 7.11.44. Not run on the handheld.
+
+The Vita Pro's firmware can light the panel on VP1 through Esmart1
+(`VITA_PANEL_VP=1`, `PcdVop2MipiPort` 1), as Android has it on that
+handheld: MIPI0_IF_CTRL 0x80100037, dclk_vp1 from VPLL at 140.00 MHz,
+VP1's OVL_LAYER_SEL 0xfff2. The driver reads MIPI0_IF_CTRL once at start
+(`PanelPort` overrides) and, when the panel is on VP1 or VP2:
+
+| | Panel on VP0 (before) | Panel at home on VP1 |
+|---|---|---|
+| Source 0's window at start | Esmart0, CFG_DONE 0x00018001 | Esmart1, CFG_DONE 0x00028002 |
+| HDMI plugged, one source | VP0 taken from the panel, MIPI0 detached | VP0 set up from nothing (`Vp0_Statics`), the panel only dark (backlight) |
+| Back to the panel | VP0 reprogrammed for MIPI0 (`Dsi_*`) | nothing written to VP1; source 0's window is Esmart1 again |
+| `HdmiExtend` 1, both in use | the panel moved to its second port | nothing moves: panel VP1/Esmart1, HDMI VP0/Esmart0 |
+| `HdmiExtend` 1, HDMI alone | the second port parked | backlight off, the panel stays on VP1 |
+| `UsbcDp` 1 on a panel boot | DP on VP1 from VPLL (refused when VPLL is the panel's, `Dp_Off` 5) | DP on VP0 from a GPLL or CPLL divider ([USBC-DP.md](USBC-DP.md)); HDMI hot-plug next to it, HDMI and DP taking turns on VP0 (`UsbcDpHdmi`, [HDMI-HPD.md](HDMI-HPD.md#hdmi-next-to-usb-c-displayport)) |
+
+VP0 on such a boot was never touched by the firmware. Before the first
+HDMI or DisplayPort mode set the driver writes what the firmware's
+Vop2Dxe writes for VP0 on an HDMI boot: OVL_LAYER_SEL(0) 0xff20, the
+three mixers, BG_DLY 20, the AXI and post urgency, ACM out of bypass,
+Esmart0's port select, AXI IDs and alpha map; and dclk_vp0_src is set to
+GPLL / 8 (148.5 MHz, Android's value) for the moment between VP0 leaving
+standby and the HDMI PHY's clock taking over.
+
+Trace: `Panel_IfCtrl`, `Panel_Home` (0, 1 or 2), `Panel_HomeFrom` (0 no
+panel, 1 the register, 2 the setting), `Scan_Win0` (Esmart << 4 | port:
+0x00 or 0x11), `Vp0_Statics`, `Dual_Port`.
+
 ## Trace values
 
 Under `Device Parameters\maliwddm`, with those in [HDMI-HPD.md](HDMI-HPD.md):
@@ -60,6 +107,8 @@ Under `Device Parameters\maliwddm`, with those in [HDMI-HPD.md](HDMI-HPD.md):
 | Name | Meaning |
 |---|---|
 | `Hpd_ExtendSetting`, `Dual_On` | The setting as read; two sources reported. |
+| `Hpd_ExtendPortSetting`, `Dual_Port`, `Dual_P2Port` | `HdmiExtendPort` as read (0 unset); the panel's second port in use (1 or 2); the port the last move to it programmed. |
+| `Hpd_Panel`, `Hpd_PanelTotals` | A known panel's size (W << 16 \| H); the totals display.c has for the firmware's timing, for comparison. |
 | `Dual_IsSup` | Last changed IsSupportedVidPn: paths \| topology reason << 4 \| path reason << 8 \| supported << 12 \| source 0's target << 16 \| source 1's << 24 (0xFF none). Topology reasons: 1 clone, 2 a target twice, 3 no such source/target, 4 too many paths, 5 source 1 rotated. |
 | `Dual_Commits`, `Dual_Commit` | Commits; source 0's target << 24 \| source 1's << 16 \| panel port before << 8 \| after (0 VP0, 2 VP2, 15 off). |
 | `Dual_Steps` | Steps run, a nibble each, first lowest: 1 park, 2 panel on VP0, 3 panel to VP2, 4 HDMI, 5 backlight on, 6 off. |

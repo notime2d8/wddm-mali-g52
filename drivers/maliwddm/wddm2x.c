@@ -12,9 +12,8 @@
  *      completes at once. No GPU virtual addressing.
  *   1  the same, and GpuMmu: VirtualAddressingSupported, the page-table
  *      description, CreateProcess, SetRootPageTable, SubmitCommandVirtual
- *      and the page-table paging operations. The Mali still runs only
- *      physical-mode work on AS0; per-process address spaces come in P2.
- *      This shape asks whether dxgkrnl starts this adapter as GpuMmu.
+ *      and the page-table paging operations. User jobs use process
+ *      address spaces AS1-AS7; AS0 is reserved for the physical path.
  *
  * The interface facts this follows (not code) were learned from the two
  * WinMali drivers in github.com/awesomefroggy29/Panorama: Jamie's
@@ -85,8 +84,78 @@ static BOOLEAN SyncCopyDone(PVOID Context)
     return TRUE;
 }
 
+/* ---- B1: copy-node packets are held, never failed ----
+ * What dxgkrnl 22631 does when SubmitCommandVirtual fails on the paging
+ * node is unknown, and its paging fences must retire in order. So a packet
+ * this driver cannot carry out is accepted and held: it and every later
+ * copy-node packet stay incomplete until a reset ends the hold.
+ *   Reset: a paging flush left stale translations reachable. The running
+ *          chain was faulted with ADAPTER_RESET_REQUIRED (command.c
+ *          MwAbortVirtualRunning); any GPU reset removes the translations,
+ *          after which the held fences complete (MwCopyHoldAfterReset).
+ *   Bad:   a malformed paging buffer or an operation not carried out (the
+ *          marker root -1). Never completed as if done: node 1's TDR
+ *          aborts it (MwResetEngine), or an adapter reset.
+ * Interrupt lock held. */
+static void CopyHold(MW_ADAPTER *A, ULONG Fence, BOOLEAN NeedsReset, BOOLEAN Bad)
+{
+    if (!A->CopyHeld) {
+        A->CopyHolds++;
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "maliwddm: copy fence %u held (%s)\n", Fence, Bad ? "not carried out" : "stale translations");
+    }
+    A->CopyHeld = TRUE;
+    A->CopyHeldReset |= NeedsReset;
+    A->CopyHeldBad |= Bad;
+    A->CopyHeldFence = Fence;
+}
+
+/* After a GPU reset (interrupt lock held). Adapter: MwResetFromTimeout,
+ * where dxgkrnl restarts every node itself, so the hold just ends. An
+ * engine reset removed the stale translations a Reset hold waits for: its
+ * fences complete now, in order. A Bad hold stays for node 1's TDR. */
+void MwCopyHoldAfterReset(MW_ADAPTER *A, BOOLEAN Adapter)
+{
+    if (!A->CopyHeld)
+        return;
+    if (Adapter) {
+        A->CopyHeld = A->CopyHeldReset = A->CopyHeldBad = FALSE;
+        return;
+    }
+    A->CopyHeldReset = FALSE;
+    if (!A->CopyHeldBad) {
+        MW_COPY_DONE done = {A, A->CopyHeldFence};
+
+        A->CopyHeld = FALSE;
+        (void)SyncCopyDone(&done);
+    }
+}
+
+/* Node 1's TDR: the held fences are aborted (returned as the last aborted
+ * fence) and the hold ends. FALSE: nothing was held. */
+BOOLEAN MwCopyHoldAbort(MW_ADAPTER *A, ULONG *LastAborted)
+{
+    if (!A->CopyHeld)
+        return FALSE;
+    *LastAborted = A->CopyHeldFence;
+    InterlockedExchange(&CopyFence, (LONG)A->CopyHeldFence);
+    A->CopyHeld = A->CopyHeldReset = A->CopyHeldBad = FALSE;
+    return TRUE;
+}
+
+static BOOLEAN SyncCopySubmit(PVOID Context)
+{
+    MW_COPY_DONE *c = (MW_COPY_DONE *)Context;
+
+    if (c->A->CopyHeld) {
+        CopyHold(c->A, c->Fence, FALSE, FALSE);
+        return TRUE;
+    }
+    return SyncCopyDone(c);
+}
+
 /* A submission on the copy node: its work (paging) was done on the CPU when
- * it was built, so it is complete now. */
+ * it was built, so it is complete now, unless earlier ones are held. */
 NTSTATUS MwCopyNodeSubmit(MW_ADAPTER *A, ULONG Fence)
 {
     MW_COPY_DONE c;
@@ -95,7 +164,7 @@ NTSTATUS MwCopyNodeSubmit(MW_ADAPTER *A, ULONG Fence)
     c.A = A;
     c.Fence = Fence;
     InterlockedIncrement(&CopySubmits);
-    return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopyDone, &c, 0, &ret);
+    return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopySubmit, &c, 0, &ret);
 }
 
 ULONG MwCopyNodeFence(void)
@@ -238,6 +307,7 @@ NTSTATUS MwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Info)
     RtlZeroMemory(c, size);
     c->ReadOnlyMemorySupported = 1;
     c->NoExecuteMemorySupported = 1;
+    c->PageTableUpdateRequireAddressSpaceIdle = 1;
     c->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
     c->VirtualAddressBitCount = MwPlan.VaBits;
     c->PageTableLevelCount = MwPlan.PtLevels;
@@ -258,8 +328,12 @@ NTSTATUS MwQueryPageTableLevelDesc(const DXGKARG_QUERYADAPTERINFO *Info)
         return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(d, Info->OutputDataSize);
     d->PageTableIndexBitCount = MwPlan.PtIndexBits;
-    d->PageTableSegmentId = MwGpuMmuPtSegment;
-    d->PagingProcessPageTableSegmentId = MwGpuMmuPtSegment;
+    /* A Mali walker needs bus addresses, so the 4 KB tables live in
+     * system memory, outside the aperture segment's offset namespace. */
+    if (MwGpuMmuPtSegment != 0)
+        MwBc("ignoring GpuMmuPtSegment %u: Mali roots require system PFNs", MwGpuMmuPtSegment);
+    d->PageTableSegmentId = 0;
+    d->PagingProcessPageTableSegmentId = 0;
     d->PageTableSizeInBytes = MwPlan.PtSize;
     d->PageTableAlignmentInBytes = MwPlan.PtAlign;  /* never 0: dxgmms2 divides by it */
     return STATUS_SUCCESS;
@@ -302,15 +376,11 @@ NTSTATUS MwQuery3xCaps(const DXGKARG_QUERYADAPTERINFO *Info)
     }
 }
 
-/* ---- the GpuMmu DDIs (shape 1) ----
- * Recorded, not yet used by the Mali (P2 binds roots to address spaces). */
+/* ---- the GpuMmu DDIs (shape 1) ---- */
 
-static volatile LONG Processes, RootSets, VirtSubmits, VirtSubmits3d;
+static volatile LONG Processes, RootSets, VirtSubmits, VirtSubmits3d, PagingRefused;
 
-typedef struct {
-    HANDLE hDxgkProcess;
-    ULONG Flags;
-} MW_PROCESS;
+NTKERNELAPI PCHAR PsGetProcessImageFileName(PEPROCESS Process);
 
 NTSTATUS APIENTRY MwCreateProcess(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEPROCESS *Arg)
 {
@@ -319,26 +389,76 @@ NTSTATUS APIENTRY MwCreateProcess(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEPROCES
     UNREFERENCED_PARAMETER(hAdapter);
     if (p == NULL)
         return STATUS_NO_MEMORY;
-    p->hDxgkProcess = Arg->hDxgkProcess;
-    p->Flags = Arg->Flags.Value;
+    p->DxgkHandle = Arg->hDxgkProcess;
+    {
+        const char *img = PsGetProcessImageFileName(PsGetCurrentProcess());
+        for (ULONG i = 0; img != NULL && i < 15 && img[i] != 0; i++)
+            p->Image[i] = img[i];
+    }
     Arg->hKmdProcess = p;
     InterlockedIncrement(&Processes);
     return STATUS_SUCCESS;
 }
 
+typedef struct {
+    MW_ADAPTER *Adapter;
+    const MW_PROCESS *Process;
+} MW_AS_DESTROY;
+
+static BOOLEAN SyncDestroyAddressSpace(PVOID Context)
+{
+    const MW_AS_DESTROY *d = Context;
+    MW_ADAPTER *a = d->Adapter;
+
+    if (a->BindingAs != 0 && (a->BindingOwner == d->Process ||
+        a->AddressSpaces.Slots[a->BindingAs].Owner == d->Process))
+        MwCancelVirtualBind(a);
+    for (ULONG i = 1; i < MW_AS_COUNT; i++) {
+        MW_AS_SLOT *slot = &a->AddressSpaces.Slots[i];
+
+        if (slot->Owner != d->Process)
+            continue;
+        /* VidSch drains contexts before DestroyProcess. */
+        if (slot->Busy)
+            return FALSE;
+        BOOLEAN ok = !a->GpuUp || MkAsProgram(&a->Gpu, i, 0);
+        if (!ok)
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "maliwddm: AS%u destroy timed out\n", i);
+        MwAsForget(slot, !ok);
+    }
+    return TRUE;
+}
+
 NTSTATUS APIENTRY MwDestroyProcess(IN_CONST_HANDLE hAdapter, IN_CONST_HANDLE hKmdProcess)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (hKmdProcess != NULL)
-        ExFreePoolWithTag(hKmdProcess, MW_TAG);
+    MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
+    MW_AS_DESTROY d = { a, hKmdProcess };
+    BOOLEAN done = FALSE;
+
+    if (hKmdProcess == NULL)
+        return STATUS_SUCCESS;
+    if (a->GpuUp && !a->Stopping) {
+        NTSTATUS st = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,
+                                                        SyncDestroyAddressSpace, &d, 0, &done);
+        if (!NT_SUCCESS(st) || !done)
+            return NT_SUCCESS(st) ? STATUS_DEVICE_BUSY : st;
+    }
+    ExFreePoolWithTag(hKmdProcess, MW_TAG);
     InterlockedDecrement(&Processes);
     return STATUS_SUCCESS;
 }
 
 VOID APIENTRY MwSetRootPageTable(IN_CONST_HANDLE hAdapter, const DXGKARG_SETROOTPAGETABLE *Arg)
 {
+    MW_CONTEXT *ctx = (MW_CONTEXT *)Arg->hContext;
+    ULONG64 pa = Arg->Address.SegmentOffset;
+
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(Arg);
+    if (ctx != NULL) {
+        if (Arg->Address.SegmentId != 0 || !MwGpuPaValid(pa))
+            pa = 0;
+        InterlockedExchange64(&ctx->RootPa, (LONG64)pa);
+    }
     InterlockedIncrement(&RootSets);
 }
 
@@ -350,26 +470,172 @@ SIZE_T APIENTRY MwGetRootPageTableSize(IN_CONST_HANDLE hAdapter, DXGKARG_GETROOT
     return PAGE_SIZE;
 }
 
-/* Paging buffers of a GpuMmu driver come here (on node 1): done when built,
- * so complete. Anything on node 0 goes through the ordinary queue as a
- * submission with no jobs, so fences complete in order: no UMD submits in
- * virtual mode yet, and the count says if one did. */
+typedef struct {
+    MW_ADAPTER *Adapter;
+    const ULONG64 *Roots;
+    UINT Count;
+    ULONG Fence;
+    NTSTATUS Status;            /* SUCCESS, or PENDING: held (B1) */
+    BOOLEAN Notify;             /* a copy-node packet (else an immediate FLUSH_TLB) */
+    BOOLEAN Bad;                /* malformed, or an operation not carried out */
+} MW_PAGING_SUBMIT;
+
+static int FlushPagingAs(void *Context, unsigned As)
+{
+    MW_ADAPTER *a = Context;
+    MW_AS_SLOT *slot = &a->AddressSpaces.Slots[As];
+
+    if (a->BindingAs == As) {
+        MwCancelVirtualBind(a);
+        return TRUE;
+    }
+    /* Wddm2TestStuckFlush (test only, default 0): the flush of an address
+     * space with a running chain is carried out and then treated as timed
+     * out, to see on the device what dxgkrnl does with
+     * ADAPTER_RESET_REQUIRED (I1). A real timeout needs a broken GPU. */
+    if (MkAsFlush(&a->Gpu, As) && !(MwWddm2TestStuckFlush != 0 && slot->Busy))
+        return TRUE;
+    if (slot->Busy) {
+        /* A live chain can still reach the stale translations (I1). It is
+         * stopped and faulted with ADAPTER_RESET_REQUIRED; nothing starts
+         * and the paging fence is held until a GPU reset. */
+        MwAbortVirtualRunning(a, As);
+        return FALSE;
+    }
+
+    /* No chain can select this slot once it is quarantined. Other roots
+     * in the packet still need to be flushed before fence retirement. */
+    MkAsMaskFault(&a->Gpu, As);
+    MwAsForget(slot, TRUE);
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+               "maliwddm: quarantined idle AS%u after paging flush timeout\n", As);
+    return TRUE;
+}
+
+static BOOLEAN SyncVirtualPaging(PVOID Context)
+{
+    MW_PAGING_SUBMIT *s = Context;
+    MW_ADAPTER *a = s->Adapter;
+    MW_COPY_DONE done = {a, s->Fence};
+    unsigned failed;
+
+    /* Behind a held packet, or not to be carried out: held (B1). */
+    if (s->Notify && (a->CopyHeld || s->Bad)) {
+        CopyHold(a, s->Fence, FALSE, s->Bad);
+        s->Status = STATUS_PENDING;
+        return TRUE;
+    }
+    if (a->AsResetRequired) {
+        if (!s->Notify) {
+            s->Status = STATUS_DEVICE_NOT_READY;
+            return FALSE;
+        }
+        CopyHold(a, s->Fence, TRUE, FALSE);
+        s->Status = STATUS_PENDING;
+        return TRUE;
+    }
+    /* With the GPU down no translation is cached anywhere: nothing to flush. */
+    if (a->GpuUp) {
+        for (UINT i = 0; a->BindingAs != 0 && i < s->Count; i++) {
+            if (s->Roots[i] == a->BindingRoot)
+                MwCancelVirtualBind(a);
+        }
+        failed = MwFlushPagingRoots(&a->AddressSpaces, s->Roots, s->Count, a, FlushPagingAs);
+        if (failed != MW_AS_NONE) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "maliwddm: AS%u paging flush timed out\n", failed);
+            if (!s->Notify) {
+                s->Status = STATUS_IO_TIMEOUT;
+                return FALSE;
+            }
+            CopyHold(a, s->Fence, TRUE, FALSE);
+            s->Status = STATUS_PENDING;
+            return TRUE;
+        }
+    }
+    s->Status = STATUS_SUCCESS;
+    if (!s->Notify)
+        return TRUE;
+    InterlockedIncrement(&CopySubmits);
+    return SyncCopyDone(&done);
+}
+
 NTSTATUS APIENTRY MwSubmitCommandVirtual(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
-    DXGKARG_SUBMITCOMMAND s;
+    const MW_VSUBMIT *v = Arg->pDmaBufferPrivateData;
+    MW_CONTEXT *ctx = (MW_CONTEXT *)Arg->hContext;
+    UINT bytes = Arg->DmaBufferUmdPrivateDataSize;
 
     InterlockedIncrement(&VirtSubmits);
-    if (Arg->NodeOrdinal == MW_COPY_NODE)
+    if (Arg->NodeOrdinal == MW_COPY_NODE && Arg->Flags.Paging && bytes == 0) {
+        ULONG64 roots[MW_PAGING_RECORD_COUNT];
+        MW_PAGING_SUBMIT s = {a, roots, Arg->DmaBufferSize / sizeof(ULONG64),
+                             Arg->SubmissionFenceId, STATUS_DEVICE_NOT_READY, TRUE, FALSE};
+        BOOLEAN done = FALSE;
+
+        /* Only this driver's BuildPagingBuffer makes these buffers: a
+         * malformed one, or a root marked -1 (an operation not carried
+         * out), is held, never failed and never completed (B1). */
+        if (Arg->DmaBufferSize % sizeof(ULONG64) || s.Count > RTL_NUMBER_OF(roots) ||
+            Arg->DmaBufferPrivateDataSize < Arg->DmaBufferSize ||
+            (s.Count != 0 && Arg->pDmaBufferPrivateData == NULL)) {
+            s.Bad = TRUE;
+            s.Count = 0;
+        }
+        if (s.Count != 0)
+            RtlCopyMemory(roots, Arg->pDmaBufferPrivateData, Arg->DmaBufferSize);
+        for (UINT i = 0; i < s.Count; i++)
+            if (!MwGpuPaValid(roots[i]))
+                s.Bad = TRUE;
+        if (s.Bad)
+            InterlockedIncrement(&PagingRefused);
+        (void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncVirtualPaging, &s, 0, &done);
+        return STATUS_SUCCESS;
+    }
+    /* Node 1 also receives scheduler packets with no paging operations. */
+    if (Arg->NodeOrdinal == MW_COPY_NODE && !Arg->Flags.Paging)
         return MwCopyNodeSubmit(a, Arg->SubmissionFenceId);
+    if (Arg->NodeOrdinal != 0 || Arg->EngineOrdinal != 0 || Arg->Flags.Paging)
+        return STATUS_INVALID_PARAMETER;
+
+    /* Kernel-built presents and scheduler null packets still use the
+     * ordered completion path. UMD private data never reaches MwSubmitCommand. */
+    if (bytes == 0) {
+        DXGKARG_SUBMITCOMMAND s = {0};
+
+        s.hContext = Arg->hContext;
+        s.Flags = Arg->Flags;
+        s.SubmissionFenceId = Arg->SubmissionFenceId;
+        if (Arg->Flags.Present) {
+            s.pDmaBufferPrivateData = Arg->pDmaBufferPrivateData;
+            s.DmaBufferPrivateDataSize = Arg->DmaBufferPrivateDataSize;
+        }
+        return MwSubmitCommand(hAdapter, &s);
+    }
+
     InterlockedIncrement(&VirtSubmits3d);
-    RtlZeroMemory(&s, sizeof(s));
-    s.hContext = Arg->hContext;
-    s.SubmissionFenceId = Arg->SubmissionFenceId;
-    s.Flags = Arg->Flags;
-    s.NodeOrdinal = Arg->NodeOrdinal;
-    s.EngineOrdinal = Arg->EngineOrdinal;
-    return MwSubmitCommand(hAdapter, &s);
+    MwVersionRendered();    /* shape 1: dwm draws through here (the one-shot fallback's confirm) */
+    if (ctx == NULL || !ctx->Virtual || ctx->Device->Process == NULL ||
+        v == NULL || bytes > Arg->DmaBufferPrivateDataSize ||
+        bytes < (UINT)FIELD_OFFSET(MW_VSUBMIT, Commands) || v->Magic != MW_VSUBMIT_MAGIC ||
+        v->Count == 0 || v->Count > MW_MAX_COMMANDS ||
+        bytes != FIELD_OFFSET(MW_VSUBMIT, Commands) + v->Count * sizeof(v->Commands[0]) ||
+        !MwGpuVaValid(Arg->DmaBufferVirtualAddress, Arg->DmaBufferSize))
+        return MwQueueVirtual(a, ctx, Arg->SubmissionFenceId, NULL, 0, TRUE);
+    for (UINT i = 0; i < v->Count; i++) {
+        const MW_COMMAND *c = &v->Commands[i];
+
+        /* A timestamp job holds the cycle counter while it runs, as in
+         * physical mode (Kick), and one marked MW_CMD_FLAG_OVERLAP may
+         * start beside its own process's fragment chain (KickOverlap). */
+        if (!MwCmdValid(c->Type, c->Slot, c->Jc) || (c->Jc & 7) != 0 ||
+            !MwGpuVaValid(c->Jc, 32) || !(a->Gpu.F.JsPresent & (1u << c->Slot)))
+            return MwQueueVirtual(a, ctx, Arg->SubmissionFenceId, NULL, 0, TRUE);
+    }
+    if (Arg->Flags.NullRendering)
+        return MwQueueVirtual(a, ctx, Arg->SubmissionFenceId, NULL, 0, FALSE);
+    return MwQueueVirtual(a, ctx, Arg->SubmissionFenceId, v->Commands, v->Count, FALSE);
 }
 
 /* ---- the two DDIs every 2.x interface must fill in ----
@@ -421,44 +687,131 @@ void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R)
 
 /* ---- paging operations a 2.x VidMm asks for ---- */
 
-/* The legacy Mali LPAE encoding (maligpu.h): leaf pages pa | 0x2C5 (block
- * type, ATTRINDX 1, read, write, outer shareable), XN at bit 54; tables
- * pa | 3. ReadOnly clears the write bit 0x80. */
-static ULONG64 MaliPte(const DXGK_PTE *P, BOOLEAN Leaf)
+static unsigned long long MaliPte(const void *Entries, unsigned Index, int Leaf)
 {
-    ULONG64 pa = P->PageAddress & 0x000000FFFFFFF000ULL;
+    const DXGK_PTE *p = &((const DXGK_PTE *)Entries)[Index];
 
-    if (!P->Valid)
-        return 0;
-    if (!Leaf)
-        return pa | MK_PTE_TABLE;
-    pa |= MK_PTE_PAGE;
-    if (P->ReadOnly)
-        pa &= ~0x80ULL;
-    if (P->NoExecute)
-        pa |= MK_PTE_XN;
-    return pa;
+    /* Segment offsets are never bus addresses. All virtual allocations
+     * have system PFNs, including the separate virtual view of primaries. */
+    return MwEncodePte(MwPtePa(p->PageAddress), p->Valid && !p->Zero && !p->LargePage &&
+                       p->Segment == 0 && p->PhysicalAdapterIndex == 0,
+                       Leaf != 0, p->ReadOnly != 0, p->NoExecute != 0);
 }
 
 static volatile LONG PtUpdates, PtEntries, PtRefusedMode;
 
-static void UpdatePageTable(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *U)
+static void CleanPtes(unsigned long long *Table, unsigned Entries)
 {
-    ULONG64 *pt;
-    /* VidMm's level 0 is the leaf (as both WinMali drivers found). */
-    BOOLEAN leaf = U->PageTableLevel == 0;
+    MwDcClean(Table, Entries * sizeof(*Table));
+}
+
+/* A primary can have both an aperture mapping and a process VA. Compare
+ * the first system-memory leaf with the backing MDL's first PFN when both
+ * views are available. A mismatched allocation or offset is not evidence.
+ * The virtual queue remains disabled until a comparison establishes units. */
+static void SetPteUnits(MW_ADAPTER *A, int Units, const char *How)
+{
+    LONG old = MW_PTE_UNVERIFIED;
+
+    /* Units other than MW_PTE_UNITS stick: the PTEs already written are
+     * wrong then, and virtual jobs stay refused. */
+    if (Units == MW_PTE_UNITS)
+        old = InterlockedCompareExchange(&A->PteAddressUnits, Units, MW_PTE_UNVERIFIED);
+    else if (Units != MW_PTE_UNVERIFIED)
+        old = InterlockedExchange(&A->PteAddressUnits, Units);
+    if (Units != MW_PTE_UNVERIFIED && old != Units && old != -MW_PTE_UNITS)
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "maliwddm: virtual PTE address units %d (1 = bytes, -1 = PFN), from %s\n", Units, How);
+}
+
+/* Shape 1, StartDevice (PASSIVE): the RAM map for the I2 check below. */
+void Mw2xRamRanges(MW_ADAPTER *A)
+{
+    PPHYSICAL_MEMORY_RANGE r;
+    ULONG n = 0;
+
+    A->RamRanges = 0;
+    if (!MwGpuMmu() || (r = MmGetPhysicalMemoryRanges()) == NULL)
+        return;
+    for (ULONG i = 0; (r[i].BaseAddress.QuadPart != 0 || r[i].NumberOfBytes.QuadPart != 0) &&
+                      n < MW_RAM_RANGES; i++) {
+        A->Ram[n].Base = (ULONG64)r[i].BaseAddress.QuadPart;
+        A->Ram[n].End = A->Ram[n].Base + (ULONG64)r[i].NumberOfBytes.QuadPart;
+        n++;
+    }
+    ExFreePool(r);
+    A->RamRanges = n;
+    MwBc("GpuMmu: %u RAM ranges, first 0x%I64x-0x%I64x", n, n ? A->Ram[0].Base : 0, n ? A->Ram[0].End : 0);
+}
+
+/* I2: the units of DXGK_PTE.PageAddress, confirmed independently before
+ * any virtual job runs. First choice, a primary with both views: its first
+ * leaf against the backing MDL's first PFN. Otherwise the RAM map: every
+ * valid system-memory leaf must be a RAM byte address and not a RAM page
+ * number, MW_PTE_RAM_VOTES of them; one leaf that reads only as a page
+ * number settles PFN units (jobs stay refused). A mismatched allocation or
+ * offset is not evidence. */
+static void CheckPteAddressUnits(MW_ADAPTER *A, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *U)
+{
+    const DXGK_PTE *p = U->pPageTableEntries;
+    MW_ALLOCATION *alloc = U->hAllocation;
+    int units = MW_PTE_UNVERIFIED;
+    UINT count, votes = 0;
+
+    if (U->PageTableLevel != 0 || !U->NumPageTableEntries || A->PteAddressUnits != MW_PTE_UNVERIFIED)
+        return;
+    if (!U->Flags.Repeat && U->AllocationOffsetInBytes == 0 && alloc != NULL && p->Valid &&
+        !p->Zero && !p->LargePage && p->Segment == 0 && p->PhysicalAdapterIndex == 0) {
+        ExAcquireFastMutex(&A->MmuLock);
+        if (alloc->Mapped && alloc->Mdl != NULL && alloc->Pages != 0 && alloc->MdlPages == alloc->Pages) {
+            const PFN_NUMBER pfn = MmGetMdlPfnArray(alloc->Mdl)[alloc->MdlPage];
+            units = MwPteAddressUnits(p->PageAddress, pfn);
+        }
+        ExReleaseFastMutex(&A->MmuLock);
+        if (units != MW_PTE_UNVERIFIED) {
+            SetPteUnits(A, units, "an MDL");
+            return;
+        }
+    }
+    if (A->RamRanges == 0)
+        return;
+    count = U->Flags.Repeat ? 1 : U->NumPageTableEntries;
+    for (UINT i = 0; i < count && i < 64; i++) {
+        const DXGK_PTE *e = &p[i];
+        int r;
+
+        if (!e->Valid || e->Zero || e->LargePage || e->Segment != 0 || e->PhysicalAdapterIndex != 0)
+            continue;
+        r = MwPteUnitsByRam(e->PageAddress, A->Ram, A->RamRanges);
+        if (r == -MW_PTE_UNITS) {
+            SetPteUnits(A, r, "the RAM map");
+            return;
+        }
+        if (r != MW_PTE_UNITS) {
+            InterlockedIncrement(&A->PteRamOther);
+            continue;           /* neither: no evidence from this leaf */
+        }
+        votes++;
+    }
+    if (votes != 0 && (ULONG)InterlockedAdd(&A->PteRamVotes, (LONG)votes) >= MW_PTE_RAM_VOTES)
+        SetPteUnits(A, MW_PTE_UNITS, "the RAM map");
+}
+
+static void UpdatePageTable(MW_ADAPTER *A, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *U)
+{
 
     InterlockedIncrement(&PtUpdates);
     if (U->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || U->PageTableAddress.CpuVirtual == NULL ||
-        U->pPageTableEntries == NULL || U->Flags.Use64KBPages) {
+        U->pPageTableEntries == NULL || U->Flags.Use64KBPages ||
+        !MwPteRangeValid(U->PageTableLevel, U->StartIndex, U->NumPageTableEntries)) {
         InterlockedIncrement(&PtRefusedMode);
         return;
     }
-    pt = (ULONG64 *)U->PageTableAddress.CpuVirtual + U->StartIndex;
-    for (UINT i = 0; i < U->NumPageTableEntries; i++)
-        pt[i] = MaliPte(&U->pPageTableEntries[U->Flags.Repeat ? 0 : i], leaf);
+    CheckPteAddressUnits(A, U);
+    InterlockedIncrement64(&A->PtGen);      /* before the entries: a flush that saw this value may have missed them */
+    MwApplyPtes(U->PageTableAddress.CpuVirtual, U->StartIndex, U->NumPageTableEntries,
+                U->PageTableLevel, U->Flags.Repeat, U->pPageTableEntries, MaliPte, CleanPtes);
     InterlockedAdd(&PtEntries, (LONG)U->NumPageTableEntries);
-    KeMemoryBarrier();
 }
 
 /* From MwBuildPagingBuffer when WddmProbe is in effect: everything the
@@ -466,21 +819,68 @@ static void UpdatePageTable(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *U)
  * dxgmms2 bugchecks on one (0x10E). */
 BOOLEAN Mw2xPagingOp(MW_ADAPTER *A, DXGKARG_BUILDPAGINGBUFFER *Arg)
 {
-    UNREFERENCED_PARAMETER(A);
     switch (Arg->Operation) {
     case DXGK_OPERATION_UPDATE_PAGE_TABLE:
-        UpdatePageTable(&Arg->UpdatePageTable);
+        if (MwGpuMmu())
+            UpdatePageTable(A, &Arg->UpdatePageTable);
         return TRUE;
     case DXGK_OPERATION_FLUSH_TLB:
-        /* No process address space is bound to a Mali AS yet (P2). */
-        return TRUE;
+        if (MwGpuMmu() && Arg->pDmaBuffer == NULL) {
+            ULONG64 root = Arg->FlushTlb.RootPageTableAddress.SegmentOffset;
+            MW_PAGING_SUBMIT s = { A, &root, 1, 0, STATUS_DEVICE_NOT_READY, FALSE, FALSE };
+            BOOLEAN done = FALSE;
+
+            if (Arg->FlushTlb.RootPageTableAddress.SegmentId != 0)
+                return FALSE;
+            NTSTATUS st = A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle,
+                                                            SyncVirtualPaging, &s, 0, &done);
+            return NT_SUCCESS(st) && done;
+        }
+        return TRUE; /* the buffered flush executes in SyncVirtualPaging */
+    case DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION:
+        return TRUE; /* the job manager has no context allocation to upload */
     default:
-        /* NOTIFY_RESIDENCY, COPY_PAGE_TABLE_ENTRIES,
-         * UPDATE_CONTEXT_ALLOCATION, the WDDMv1 transfer and fill, the
-         * virtual transfer and fill: nothing to do with one aperture
-         * segment and no virtual GPU work. Counted by probe.c. */
-        return TRUE;
+        return !MwGpuMmu();
     }
+}
+
+/* CPU_VIRTUAL page updates are immediate (including initialization with
+ * no DMA buffer). FLUSH_TLB is ordered at submit. A private slot carries
+ * only the root PA, so no pointer from BuildPagingBuffer survives it. */
+NTSTATUS MwBuildVirtualPagingMarker(DXGKARG_BUILDPAGINGBUFFER *Arg)
+{
+    ULONG64 root = 0;
+
+    if (Arg->pDmaBuffer == NULL)
+        return STATUS_SUCCESS;
+    if (!MwPagingRoom(Arg->DmaSize, Arg->pDmaBufferPrivateData != NULL,
+                      Arg->DmaBufferPrivateDataSize))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
+    switch (Arg->Operation) {
+    case DXGK_OPERATION_FLUSH_TLB:
+        root = Arg->FlushTlb.RootPageTableAddress.SegmentOffset;
+        if (Arg->FlushTlb.RootPageTableAddress.SegmentId != 0 || !MwGpuPaValid(root))
+            root = (ULONG64)-1;
+        break;
+    case DXGK_OPERATION_UPDATE_PAGE_TABLE:
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+    case DXGK_OPERATION_NOTIFY_RESIDENCY:
+    case DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION:
+        break;
+    default:
+        /* Do not retire unimplemented data movement as a completed copy. */
+        root = (ULONG64)-1;
+        break;
+    }
+    RtlZeroMemory(Arg->pDmaBuffer, sizeof(root));
+    RtlCopyMemory(Arg->pDmaBufferPrivateData, &root, sizeof(root));
+    Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + sizeof(root);
+    Arg->DmaSize -= sizeof(root);
+    Arg->pDmaBufferPrivateData = (PUCHAR)Arg->pDmaBufferPrivateData + sizeof(root);
+    Arg->DmaBufferPrivateDataSize -= sizeof(root);
+    return STATUS_SUCCESS;
 }
 
 /* A paging DMA buffer handed over is given something in it: an 8-byte zero
@@ -578,7 +978,7 @@ void Mw2xBcQai(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info, NTSTATUS St)
 /* For the watchdog. */
 void Mw2xCounters(ULONG *Out, ULONG Count)
 {
-    ULONG v[9];
+    ULONG v[10];
     v[0] = (ULONG)CopySubmits;
     v[1] = (ULONG)CopyFence;
     v[2] = (ULONG)Processes;
@@ -588,6 +988,7 @@ void Mw2xCounters(ULONG *Out, ULONG Count)
     v[6] = (ULONG)PtEntries;
     v[7] = (ULONG)PtRefusedMode;
     v[8] = (ULONG)CopyPreempts;
-    for (ULONG i = 0; i < Count && i < 9; i++)
+    v[9] = (ULONG)PagingRefused;     /* paging packets held as not carried out (B1) */
+    for (ULONG i = 0; i < Count && i < 10; i++)
         Out[i] = v[i];
 }

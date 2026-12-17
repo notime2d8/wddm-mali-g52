@@ -218,6 +218,22 @@ HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json
 HKR,,OpenCLDriverName,%REG_SZ%,%13%\malicl_arm64.dll ; [opencl]
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
 
+; December 1, 2026: PanelRotation 90 with the default lock left Windows
+; without a display on the Vita (only Rotate90 offered, Identity refused), so
+; the default is 0 (no policy); Windows' own orientation setting turns the
+; panel and is kept in its display configuration. Earlier text:
+; RG Vita Pro rotation build: the TD4310 DSI panel scans 1080x1920 and is
+; mounted in landscape. Windows' path rotation of 90 degrees shows it upright
+; (the firmware draws its menus at 270, the same picture). The driver uses
+; PanelRotation only on a DSI boot, never for HDMI (docs/SETTINGS.md).
+; 0x00010003 is a DWORD with FLG_ADDREG_NOCLOBBER: a value set by hand, for
+; example PanelRotation 270 or 0, survives an update.
+[MW_Inst.HW]
+AddReg = MW_VitaPanel
+
+[MW_VitaPanel]
+HKR,,PanelRotation,0x00010003,0
+
 [MW_Inst.Services]
 AddService = maliwddm,0x00000002,MW_Service
 
@@ -231,6 +247,13 @@ StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
 ServiceBinary  = %13%\maliwddm.sys
 LoadOrderGroup = Video
+AddReg         = MW_ServiceParams
+
+; 0x00010003: DWORD, no-clobber. HKR here is the service key.
+; Wddm2Shape 1 (GpuMmu, per-process GPU address spaces) is the default;
+; a value set by hand (wddm-probe.cmd) stays.
+[MW_ServiceParams]
+HKR,Parameters,Wddm2Shape,0x00010003,1
 
 [Strings]
 ProviderName  = "wddm-mali-g52"

@@ -45,8 +45,10 @@
  * driver says it smooths (DXGK_BRIGHTNESS_CAPS.SmoothBrightness), so Windows
  * sends the level it wants, not a staircase of its own.
  *
- * Levels are percent of the period, 10 to 100: the same numbers as the
- * firmware's setting, and no 0, which is a black screen. Windows keeps the
+ * Levels are percent of the period, 1 to 100: the same numbers as the
+ * firmware's setting (which stops at 10), and no 0, which is a black screen.
+ * Level 1 is 3/255 of the period, the lowest lit step of the RG Vita Pro's
+ * Android (brightness-levels in its device tree). Windows keeps the
  * level the user chose in its power settings and sets it again at every
  * start; the firmware's setting is only where each start begins.
  */
@@ -61,7 +63,7 @@
 #define BL_ENABLE_COMMIT        0x00040004u     /* CTRL_UPDATE_EN, with its write mask */
 #define BL_MAP_SIZE             0x1000u
 
-#define BL_LEVEL_MIN            10u
+#define BL_LEVEL_MIN            1u
 #define BL_LEVEL_MAX            100u
 #define BL_RAMP_TICKS           8u
 #define BL_TICK_100NS           (-150000LL)     /* 15 ms, about one clock tick */
@@ -90,6 +92,8 @@ static void BlSetDuty(MW_ADAPTER *A, ULONG Duty)
 
 static ULONG BlLevelDuty(MW_ADAPTER *A, ULONG Level)
 {
+    if (Level <= BL_LEVEL_MIN)
+        return (ULONG)(((ULONG64)A->BlPeriod * 3 + 127) / 255);
     return (ULONG)(((ULONG64)A->BlPeriod * Level + 50) / 100);
 }
 
@@ -158,14 +162,15 @@ static NTSTATUS BlGetPossible(PVOID Context, ULONG BufferSize, PUCHAR LevelCount
     UNREFERENCED_PARAMETER(Context);
 
     /* Every percent if the buffer takes it (dxgkrnl's is 101 or more), else
-     * the tens. */
+     * the lowest and the tens. */
     if (BufferSize >= BL_LEVEL_MAX - BL_LEVEL_MIN + 1)
         step = 1;
-    else if (BufferSize >= (BL_LEVEL_MAX - BL_LEVEL_MIN) / 10 + 1)
+    else if (BufferSize >= BL_LEVEL_MAX / 10 + 1)
         step = 10;
     else
         return STATUS_BUFFER_TOO_SMALL;
-    for (ULONG l = BL_LEVEL_MIN; l <= BL_LEVEL_MAX; l += step)
+    Levels[n++] = BL_LEVEL_MIN;
+    for (ULONG l = step == 1 ? BL_LEVEL_MIN + 1 : step; l <= BL_LEVEL_MAX; l += step)
         Levels[n++] = (UCHAR)l;
     *LevelCount = (UCHAR)n;
     return STATUS_SUCCESS;

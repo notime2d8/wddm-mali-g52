@@ -160,6 +160,8 @@ typedef struct {
     unsigned Build;             /* MW_BUILD of the installed package */
     unsigned Default;           /* MW2_WDDM_DEFAULT */
     unsigned LastFallbackReason;
+    unsigned BackBoots, Retries;
+    unsigned Retrying;          /* version.c's ProbeRetry for the boot running */
 } REG;
 
 static unsigned known(unsigned v)
@@ -199,6 +201,12 @@ static void run(REG *r, int how)
                 r->Armed = 0;
                 r->Confirmed = Mw2Wanted(r->Want, r->Default);
                 r->Hard = r->Soft = 0;
+                if (r->Retrying) {      /* the retry confirmed: the fallback is deleted */
+                    r->FellBack = 0;
+                    r->FellBackBuild = 0xFFFFFFFFu;
+                    r->Reason = 0;
+                    r->BackBoots = r->Retries = 0;
+                }
             }
         }
     }
@@ -211,7 +219,8 @@ static void run(REG *r, int how)
 static unsigned boot(REG *r, int how)
 {
     MW2_BOOT_IN in = { r->Want, r->Default, known(Mw2Wanted(r->Want, r->Default)), r->Armed, r->Keep,
-                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft };
+                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft,
+                       r->BackBoots, r->Retries };
     MW2_BOOT_OUT out;
     unsigned result;
 
@@ -222,7 +231,14 @@ static unsigned boot(REG *r, int how)
             r->LastMiss = out.Class;
         r->Hard = out.HardMisses;
         r->Soft = out.SoftMisses;
+        r->BackBoots = out.BackBoots;
+        r->Retries = out.Retries;
+        if (out.RetryFailed)
+            r->Armed = 0;
     }
+    CHECK(!out.Retry || (out.Result == MW2_RESULT_ACTIVE && out.Arm), "a retry is an armed 2.x boot");
+    CHECK(!out.RetryFailed || out.Result == MW2_RESULT_STAYED_BACK, "a failed retry is 1.3");
+    r->Retrying = out.Retry;
     if (out.FallBack && !r->RegistryBroken) {
         CHECK(out.Reason != MW2_REASON_NONE, "a fallback has a reason");
         r->FellBack = out.Wanted;
@@ -262,6 +278,7 @@ static void reg_reset(REG *r)
     r->Confirmed = 0;
     r->Keep = 0;
     r->Stage = r->Hard = r->Soft = r->Reason = r->LastMiss = 0;
+    r->BackBoots = r->Retries = 0;
 }
 
 static void check_stage_confirm(void)
@@ -311,8 +328,8 @@ static void check_fallback(void)
     CHECK(boot(&r, B_OK) == MW2_WDDM_2_0 && r.LastMiss == MW2_CLASS_NO_PRESENT, "retried at 2.0, and it works");
     CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && boot(&r, B_NOFRAME) == MW2_WDDM_2_0, "no frame twice");
     CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Reason == MW2_REASON_NO_PRESENT, "then 1.3: no frame x2");
-    for (int i = 0; i < 6; i++)
-        CHECK(boot(&r, i & 1 ? B_OK : B_NOFRAME) == MW2_WDDM_1_3, "sticky for the build (boot %d)", i);
+    for (int i = 0; i < 2; i++)
+        CHECK(boot(&r, i & 1 ? B_OK : B_NOFRAME) == MW2_WDDM_1_3, "held for the build (boot %d)", i);
     r.Build++;
     CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "a new package tries 2.0 again");
     reg_reset(&r);
@@ -334,18 +351,39 @@ static void check_fallback(void)
     CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Reason == MW2_REASON_PROBE && r.Want == 0,
           "probe: 1.3 at once, WddmProbe deleted");
 
-    /* Every pattern of eight boots (4^8): no more than two failed 2.x boots
-     * in a row, no more than three unconfirmed ones in a row, never 2.0
-     * again after a fallback with the same build, and no fallback at all
-     * unless a limit was reached. */
-    for (unsigned pat = 0; pat < 65536; pat++) {
-        unsigned hardRun = 0, missRun = 0, fell = 0, limit = 0;
+    /* Every pattern of ten boots (4^10): no more than two failed 2.x boots
+     * in a row, no more than three unconfirmed ones in a row, no fallback
+     * at all unless a limit was reached, and after a fallback 2.0 only as a
+     * retry: after Mw2RetryWait boots at 1.3, one-shot, and one that
+     * confirms ends the fallback. */
+    for (unsigned pat = 0; pat < (1u << 20); pat++) {
+        unsigned hardRun = 0, missRun = 0, fell = 0, limit = 0, back = 0, retries = 0, retried = 0;
         reg_init(&r, 0);
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
             int how = (pat >> (2 * i)) & 3;
             v = boot(&r, how);
+            if (v == MW2_WDDM_2_0 && fell) {
+                CHECK(!retried, "pattern %05x boot %d: 2.0 twice in a row after a fallback", pat, i);
+                CHECK(retries < MW2_RETRY_LIMIT && back == (MW2_RETRY_AFTER << retries),
+                      "pattern %05x boot %d: a retry after %u boots at 1.3 (%u retries)", pat, i, back, retries);
+                retried = 1;
+                back = 0;
+                if (how == B_OK) {
+                    fell = 0;
+                    retried = 0;
+                    hardRun = missRun = limit = 0;
+                    CHECK(r.FellBack == 0 && r.Retries == 0 && r.BackBoots == 0,
+                          "pattern %05x boot %d: a confirmed retry ends the fallback", pat, i);
+                }
+                continue;
+            }
+            if (retried) {
+                CHECK(v == MW2_WDDM_1_3, "pattern %05x boot %d: a failed retry falls back at once", pat, i);
+                retries++;
+                retried = 0;
+                CHECK(r.Retries == retries, "pattern %05x boot %d: retries counted", pat, i);
+            }
             if (v == MW2_WDDM_2_0) {
-                CHECK(!fell, "pattern %04x boot %d: 2.0 after a fallback", pat, i);
                 if (how == B_OK) {
                     hardRun = missRun = 0;
                 } else {
@@ -355,11 +393,14 @@ static void check_fallback(void)
                     if (hardRun >= MW2_HARD_LIMIT || missRun >= MW2_MISS_LIMIT)
                         limit = 1;
                 }
-                CHECK(hardRun <= MW2_HARD_LIMIT, "pattern %04x boot %d: %u failed in a row", pat, i, hardRun);
-                CHECK(missRun <= MW2_MISS_LIMIT, "pattern %04x boot %d: %u unconfirmed in a row", pat, i, missRun);
+                CHECK(hardRun <= MW2_HARD_LIMIT, "pattern %05x boot %d: %u failed in a row", pat, i, hardRun);
+                CHECK(missRun <= MW2_MISS_LIMIT, "pattern %05x boot %d: %u unconfirmed in a row", pat, i, missRun);
             } else {
-                CHECK(limit, "pattern %04x boot %d: 1.3 with no limit reached", pat, i);
+                CHECK(limit, "pattern %05x boot %d: 1.3 with no limit reached", pat, i);
+                if (!fell)
+                    hardRun = missRun = 0;
                 fell = 1;
+                back++;
             }
         }
     }
@@ -377,7 +418,7 @@ static void check_fallback(void)
     for (int i = 0; i < 3; i++)
         CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_1_3 && r.Armed == 0 && r.FellBack == 0, "0x1300: 1.3, untouched");
     {
-        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
+        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 };
         MW2_BOOT_OUT out;
         Mw2BootDecide(&in, &out);
         CHECK(out.Result == MW2_RESULT_NONE && !out.Arm && !out.FallBack, "0x1300: result NONE, no arming");
@@ -386,7 +427,7 @@ static void check_fallback(void)
         in.FellBackBuild = 1;
         Mw2BootDecide(&in, &out);
         CHECK(out.Result == MW2_RESULT_STAYED_BACK && !out.Arm && !out.FallBack,
-              "default fell back with this build: STAYED_BACK, nothing written");
+              "default fell back with this build: STAYED_BACK, not armed");
     }
 
     /* A value that is not a WDDM version. */
@@ -403,6 +444,113 @@ static void check_fallback(void)
     CHECK(Mw2JournalMax(MW2_WDDM_2_0, 0xFFFFFFFFu) == MW2_JOURNAL_PROBE, "a probe: 1500 events");
     CHECK(Mw2JournalMax(0, 100000u) == MW2_JOURNAL_PROBE, "ProbeJournalMax cannot raise it past 1500");
     CHECK(Mw2JournalMax(0, 0) == 0, "ProbeJournalMax 0: no journal");
+}
+
+/* Falls back by two boots without a frame: the fallback boot (1.3) follows. */
+static void fall_back(REG *r)
+{
+    CHECK(boot(r, B_NOFRAME) == MW2_WDDM_2_0 && boot(r, B_NOFRAME) == MW2_WDDM_2_0, "two blank 2.0 boots");
+    CHECK(boot(r, B_OK) == MW2_WDDM_1_3 && r->FellBack == MW2_WDDM_2_0 && r->BackBoots == 1 && r->Retries == 0,
+          "fell back: 1.3, the first boot of the wait");
+}
+
+/* Boots at 1.3 until the retry; returns how many. */
+static unsigned wait_retry(REG *r, int how)
+{
+    unsigned n = 0;
+    while (boot(r, how) == MW2_WDDM_1_3 && n < 100)
+        n++;
+    return n;
+}
+
+static void check_retry(void)
+{
+    REG r;
+
+    CHECK(Mw2RetryWait(0) == 3 && Mw2RetryWait(1) == 6 && Mw2RetryWait(2) == 12, "waits 3, 6, 12");
+
+    /* Stays back for MW2_RETRY_AFTER boots, then retries 2.0; the retry
+     * confirms and the fallback is over. */
+    reg_init(&r, 0);
+    fall_back(&r);
+    CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && boot(&r, B_OK) == MW2_WDDM_1_3, "1.3 twice more (3 at 1.3)");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "the fourth boot retries 2.0, and confirms");
+    CHECK(r.FellBack == 0 && r.FellBackBuild == 0xFFFFFFFFu && r.BackBoots == 0 && r.Retries == 0 &&
+          r.Armed == 0 && r.Reason == 0, "a confirmed retry deletes the fallback");
+    for (int i = 0; i < 5; i++)
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "2.0 from then on (boot %d)", i);
+    /* And the limits apply afresh: two blank boots fall back again. */
+    fall_back(&r);
+
+    /* A retry that fails falls back at once, whatever its stage, and the
+     * wait doubles: 3, 6, 12; then no more retries for this build. */
+    for (int how = B_NOFRAME; how <= B_CUT; how++) {
+        reg_init(&r, 0);
+        fall_back(&r);
+        CHECK(wait_retry(&r, how) == 2, "retry 1 after 3 boots at 1.3 (how %d)", how);
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Retries == 1 && r.BackBoots == 1 && r.Armed == 0 &&
+              r.FellBack == MW2_WDDM_2_0 && r.LastMiss == Mw2ClassOf(how == B_NOFRAME ? MW2_STAGE_STARTED :
+                                                                      how == B_TDRS ? MW2_STAGE_TDR_STORM :
+                                                                      MW2_STAGE_PRESENTED),
+              "failed retry: 1.3 at once, one retry counted (how %d)", how);
+        CHECK(wait_retry(&r, how) == 5, "retry 2 after 6 boots at 1.3 (how %d)", how);
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Retries == 2, "failed again (how %d)", how);
+        CHECK(wait_retry(&r, how) == 11, "retry 3 after 12 boots at 1.3 (how %d)", how);
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Retries == 3, "failed a third time (how %d)", how);
+        for (int i = 0; i < 60; i++)
+            CHECK(boot(&r, B_OK) == MW2_WDDM_1_3, "no retries left: 1.3 for good (how %d, boot %d)", how, i);
+        CHECK(r.BackBoots == 1, "no counting once the retries are spent");
+        /* A new package resets everything. */
+        r.Build++;
+        CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "a new package: 2.0 (how %d)", how);
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0, "one blank boot with it: 2.0 again (how %d)", how);
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0, "two");
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Retries == 0 && r.BackBoots == 1,
+              "falls back with fresh retries (how %d)", how);
+        CHECK(wait_retry(&r, B_OK) == 2 && r.FellBack == 0, "and retries after 3 boots, confirmed (how %d)", how);
+    }
+
+    /* A new package in the middle of a wait: 2.0 at once. */
+    reg_init(&r, 0);
+    fall_back(&r);
+    r.Build++;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "new package during the wait: 2.0");
+    /* A new package installed while a retry was armed (never confirmed):
+     * the new build's first miss, not a fallback. */
+    reg_init(&r, 0);
+    fall_back(&r);
+    CHECK(wait_retry(&r, B_NOFRAME) == 2, "retry armed");
+    r.Build++;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0 && r.Hard == 0, "new package after a blank retry: 2.0");
+
+    /* Forced 1.3 is never retried, fallback or not. */
+    reg_init(&r, 0);
+    fall_back(&r);
+    r.Want = MW2_WDDM_1_3;
+    for (int i = 0; i < 40; i++)
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Armed == 0, "0x1300 after a fallback: 1.3 (boot %d)", i);
+    CHECK(r.BackBoots == 1 && r.Retries == 0, "0x1300 leaves the wait alone");
+    reg_init(&r, MW2_WDDM_1_3);
+    for (int i = 0; i < 40; i++)
+        CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Armed == 0 && r.BackBoots == 0, "0x1300: 1.3 (boot %d)", i);
+
+    /* An explicit probe stays one-shot; a 2.0 probe's fallback is the
+     * default's too, and the default retries it in time. */
+    reg_init(&r, MW2_WDDM_2_0);
+    CHECK(boot(&r, B_CUT) == MW2_WDDM_2_0, "probe: cut");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Want == 0 && r.Reason == MW2_REASON_PROBE, "probe: one-shot");
+    CHECK(wait_retry(&r, B_OK) == 2 && r.FellBack == 0, "the default retries 2.0 after 3 boots");
+    /* A 2.1 probe that fails leaves the 2.0 default alone. */
+    reg_init(&r, 0x2100u);
+    CHECK(boot(&r, B_NOFRAME) == 0x2100u, "2.1 probe: blank");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Want == 0, "probe fell back");
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0, "the default: 2.0 at once");
+
+    /* Keep: no fallback and no retry state. */
+    reg_init(&r, 0);
+    fall_back(&r);
+    r.Keep = 1;
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0 && r.Armed == 0, "Keep after a fallback: 2.0 unarmed, as before");
 }
 
 /* ---- what each start-up gives the driver: the plan version.c builds ---- */
@@ -487,6 +635,7 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    check_retry();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

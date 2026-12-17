@@ -20,8 +20,14 @@ comments cite them; sections that were cut leave gaps.
 |---|---|
 | WDDM 2.0, physical mode (`Wddm2Shape` 0) | the default since 2026-11-24. LogonUI and the desktop on HDMI, GPU jobs through WDDM, dxdiag "Driver Model WDDM 2.0", feature level 10_1, the Task Manager GPU page. Board-tested on the JLCLab (LCKFB) TaishanPi 3M |
 | WDDM 1.3 | `WddmProbe` 0x1300, or after a fallback. No Task Manager GPU page |
-| WDDM 2.0 with GpuMmu (`Wddm2Shape` 1) | built, never confirmed on a board. Page tables are written but no work runs in virtual mode |
+| WDDM 2.0 with GpuMmu (`Wddm2Shape` 1) | the RG Vita Pro build's default since 7.11.47.2874 (the INF sets `Wddm2Shape` 1 unless a value is there): per-process GPU address spaces on AS1-AS7, so a GPU fault stops only its program. The Vita Pro's Mesa user-mode drivers (`mesa-vita`) run on virtual contexts; the older physical-mode UMDs cannot (section 10.2) |
 | WDDM 2.1 to 3.1 | the probe can report them (`wddm-probe set 2100` ... `3100`); not a goal (section 3.3) |
+
+Shape 1 was brought up with a recoverable test setup and display access
+independent of the Mali render UMD (the adapter first, then GPU jobs
+through the virtual test client once the paging and fence gates passed,
+then the desktop); section 10 has the gates and the results.
+`wddm-probe set 2000 phys` puts a board back in physical mode.
 
 The options the 2026-11-21 study weighed, and where each ended:
 
@@ -105,9 +111,16 @@ Decided in `Mw2BootDecide` (`wddm2plan.h`), run in DriverEntry:
   counts.
 - **An explicit `WddmProbe`** is one-shot: one unconfirmed boot falls back
   whatever its stage, and the value is deleted.
-- **A fallback sticks per build:** the default stays at 1.3
-  (`WddmProbeResult` 6) until another package is installed or
-  `wddm-probe default` is run.
+- **A fallback holds per build, with retries:** the default stays at 1.3
+  (`WddmProbeResult` 6) for three boots, the fallback boot included, then
+  retries 2.0 once (armed as usual). A retry that confirms deletes the
+  fallback (`WddmProbeFellBack*`, `WddmProbeBackBoots`,
+  `WddmProbeRetries`). One that does not, whatever its stage, is back at
+  1.3 on the next boot, and the wait doubles: 6 boots, then 12. After
+  three failed retries the build stays at 1.3. `WddmProbeBackBoots` counts
+  the boots at 1.3 of the wait, `WddmProbeRetries` the failed retries.
+  Another package, `wddm-probe default` or `wddm-probe set` start afresh.
+  `WddmProbe` 0x1300 and `WddmProbeKeep` 1 are never retried or counted.
 - On a fallback the driver writes `WddmProbeFellBack` (the version),
   `WddmProbeFellBackBuild`, `WddmProbeFellBackBoot` (the journal to read)
   and `WddmProbeFellBackReason`:
@@ -128,7 +141,8 @@ build.
 
 Known limit: a bugcheck before the first frame and a power cut before the
 first frame look the same, so two power cuts in the first seconds of two
-boots fall back. `wddm-probe default` brings 2.0 back.
+boots fall back. The retries above bring 2.0 back on their own;
+`wddm-probe default` does it at once.
 
 ### Switching version
 
@@ -197,22 +211,25 @@ Shape 1 (`Wddm2Shape` 1) reports:
 - `GPUMMUCAPS`: 4 levels, 48 bits, CPU-virtual page table updates,
   read-only and no-execute supported, no cache-coherent or zero PTEs;
 - `PAGETABLELEVELDESC`: 9 index bits, 4 KB tables, 4 KB alignment (0 makes
-  dxgmms2 divide by zero), segment `GpuMmuPtSegment` (default 1);
+  dxgmms2 divide by zero), system memory segment 0;
 - `InternalGpuVirtualAddressRangeStart/End` below 2^35, so VidMm's own
   addresses (monitored fences) stay in what the G52 translates;
 - CreateProcess, DestroyProcess, SetRootPageTable, GetRootPageTableSize
-  and SubmitCommandVirtual. `UPDATE_PAGE_TABLE` is written in the Mali
-  format. The tables are not bound to an address space yet.
+  and SubmitCommandVirtual. CPU-virtual page-table updates write Mali
+  entries and clean the CPU cache before returning. VidMm is asked to keep
+  the affected address space idle for these updates.
 
-The design for P2 and later: `SubmitCommandVirtual` takes an AS slot for
-the context's process (free, or the least recently used idle one, as Linux
-`panfrost_mmu_as_get`), writes `TRANSTAB`/`MEMATTR`/`TRANSCFG`, and puts
-the slot in `JS_CONFIG`. With 3 job slots at most 3 address spaces are live,
-so 8 are enough. AS0 stays for physical-mode contexts. Paging operations
-are recorded at build and run on the CPU at submit, in order with GPU work.
-Monitored fences are written by the KMD in the job-done DPC. Primaries stay
-in an aperture segment (`AccessedPhysically`) so `scanout.c` keeps getting
-their MDL.
+`SubmitCommandVirtual` binds the process's VidMm root to one of AS1-AS7
+(free, or the least recently used idle one, as Linux `panfrost_mmu_as_get`),
+writes `TRANSTAB`/`MEMATTR`/`TRANSCFG`, and starts the job on that AS. AS0
+stays reserved for physical mode. In shape 1 the job manager is a single
+serial queue: `JobSlotOverlap` ([PERF.md](PERF.md#two-job-slots)) is not
+used, so only one chain, and one process's address space, runs at a time.
+Paging submits flush the bound roots from their private records before
+completing the copy-node fence. Primaries keep their aperture mapping
+(`AccessedPhysically`) for the display and scan-out paths, so `scanout.c`
+keeps getting their MDL. See [WDDM2-VIRTUAL-UMD.md](WDDM2-VIRTUAL-UMD.md)
+for the userspace contract and integration work.
 
 ## 10. Phases
 
@@ -220,12 +237,315 @@ their MDL.
 |---|---|---|
 | P0 | host tests of the GpuMmu pieces | folded into `tests/wddm2-host` |
 | P1 | the probe: report 2.0 in physical mode | done; the default |
-| P2 | GpuMmu in the KMD with one test client (`m5test virt`); sets `VirtualMode` in the UMD adapter info | not started |
-| P3 | isolation, residency and monitored fences | not started |
-| P4 | the OpenGL ICD in virtual mode | not started |
-| P5 | the D3D11 UMD on `D3DWDDM2_0` (after option c) | not started |
-| P6 | primaries in the aperture, scan-out | not started |
+| P2 | GpuMmu in the KMD with one test client (`m5test virt`); sets `VirtualMode` in the UMD adapter info | host implementation, device validation pending |
+| P3 | isolation, residency and monitored fences | gates below: all pass on the host (`tests/vqueue-host`); on the Vita 2026-12-13 (10.2): adapter starts, virtual jobs pass in one and two processes, PTE units settled (I2). a GPU page fault reaches only its context (10.2). 22631 answers ADAPTER_RESET_REQUIRED with an adapter reset and recovers (I1, 10.2). Left: paging fills/transfers under memory pressure (G2), a desktop in shape 1 (needs the user-mode drivers) |
+| P4 | the shim, PanVK and the OpenGL ICD in virtual mode | shim done for the D3DKMT device (Mesa `vita-gpummu-umd`); PanVK and OpenGL pass in shape 1 with GPU timestamps on 2833 (10.2). Windows are shown by the CPU present until P5; trim and eviction open |
+| P5 | the D3D UMD on virtual contexts | done through the shim and the runtime's WDDM 2.0 callbacks, the DDI unchanged (Mesa `vita-gpummu-umd`): dwm and Direct3D programs render in shape 1 (10.2) |
+| P6 | primaries in the aperture, scan-out | the desktop scans out in shape 1 (2840, look confirmed, 10.2); Direct3D, OpenGL, Vulkan and VLC run on 2849; video look, sleep and a TV confirmed by the user; DirectFlip not checked |
 | P7 | version number, `CollectDiagnosticInfo`, soak | not started |
+
+### 10.1 The P3 gates
+
+What has to hold before `m5test virt` may run GPU work on a device
+(review of 2026-12-03; rebased onto the shipping
+line as `vita-gpummu`, 2026-12-10). Host = `tests/vqueue-host` runs the
+production code against a simulated G52; device = only a board can say.
+
+| Gate | What | State |
+|---|---|---|
+| B1 | a rejected or malformed submission completes in fence order, never out of order or by bugcheck | done, host. Graphics node: `DMA_PAGE_FAULTED` with STATUS_INVALID_PARAMETER in order; the context faults after. Copy node: `SubmitCommandVirtual` never fails a paging packet. A malformed buffer or an operation not carried out (marker root -1) is accepted and held with every later copy-node packet: never completed as if done; node 1's TDR (`MwResetEngine`) aborts the held fences, or an adapter reset ends the hold. A full graphics queue returns INSUFFICIENT_DMA_BUFFER as shape 0 has always done |
+| B2 | an MMU fault masks and disables its AS before the chain is stopped | done, host (UPDATE to root 0 before the stop, no GPU reset, the other process runs on) |
+| I1 | no paging fence completes while a stale translation is reachable | done, host. Idle AS whose flush times out: quarantined, fence completes. Busy AS: translation off, the chain hard-stopped and faulted with `DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED`, nothing starts, the paging fence held. Any GPU reset ends it: node 1's TDR starts the GPU over with node 0's queue kept and aborts the held fences; node 0's TDR completes them in order; an adapter reset drops them. Device (10.2): 22631 answers the flag with an adapter reset (event 4101) and virtual jobs run again |
+| I2 | PTE address units confirmed before any virtual job | done, device: `DXGK_PTE.PageAddress` is a page number (`Wd_PteUnits` 0xFFFFFFFF). No MDL sample came (no aperture view); one leaf read against the RAM map settles it (RAM from 1 GB, the readings never overlap). Byte units keep jobs refused |
+| I3 | an AS bind never spins at DIRQL | done, host (yields, resumes from the 1 ms poll, faults after 5 ms, quarantines) |
+| I4 | the first shape 1 check uses an independent display path | doc only (section 1) |
+| I5 | copy-node scheduler packets retire | done (`MwCopyNodeSubmit`) |
+| I6 | job and bind failures reach dxgkrnl as page faults | done, host (MMU, job fault, bind timeout, unverified units) |
+| G2 | virtual fill, transfer and page-table copy where the 2.0 caps let VidMm send them | not carried out, and held (B1), so a missing one costs a TDR, not wrong data. With one system-memory aperture segment VidMm should not need them; the per-operation counters in the probe key (`Pg_<n>`, `PgRefused_<n>`) say what 22631 sends. Device, desktop and m5test: only map/unmap (5, 6) and page-table updates/TLB flushes (11, 12); nothing refused or held |
+| G3 | monitored fences visible before the notification | done, host, for what P3 uses: `m5test virt` signals through the scheduler, where dxgkrnl writes the value after the packet's `DMA_COMPLETED`, which comes from the chain's interrupt after its end-of-chain cache clean (`JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE`). GPU-written fences (`MONITORED_FENCE_SIGNALED`) belong to the P4 UMD |
+| G4 | the production DDIs driven with stubs: overlapping processes, timed-out binds, process exit, fault containment, fence order, preemption | done, host (`tests/vqueue-host`, section 15). Residency trim and eviction above 1 GB: not modelled (VidMm's side) |
+| G5 | shape 0 unchanged | done, host: `make -C tests/vqueue-host identity BASE=<rev>` writes the same registers and sends the same notifications as the shipping line (ae3eb47, 49 events); shape 0 forces nothing new (`JobSlotOverlap` is off only in shape 1). Device: 2829 in shape 0, desktop as on 2828 (user, 2026-12-13); 2832 in shape 0, desktop normal (user) |
+
+### 10.2 The first shape 1 boot on the RG Vita Pro
+
+Package 7.11.47.2829 (`vita-gpummu-card`: the card's kernel 1f3eddc plus
+this branch; every user-mode file is 2828's) carries `wddm-probe.cmd`.
+The independent path of I4 is SSH, and the probe's one-shot fallback.
+
+1. Shape 0 parity (G5): install 2829 live, then desktop, a window drag and
+   a video as on 2828. `wddm-probe check` for the baseline.
+2. `wddm-probe set 2000 gpummu`, full restart. Read with `wddm-probe check`:
+   section 1 (confirmed or fell back), 2b (`Pg_<n>`, `PgRefused_<n>`,
+   `Wd_CopyHolds`, `Wd_PagingHeld`), 2c (event 549), 4 (driver model).
+   The production user-mode drivers cannot run in shape 1: their jobs
+   fault, or their contexts are refused with `virtonly`. A dark or flashing
+   panel is expected; the question is whether the adapter starts.
+3. If jobs fault in a loop: `wddm-probe set 2000 gpummu virtonly`, restart.
+4. `wddm-probe default`, full restart: back to shape 0.
+
+Results, 2026-12-13 and 14 (Windows 11 22631, packages 2829 to 2833):
+- Shape 0: 2829 and 2832 desktop normal (user). Live installs blank the panel
+  for a moment.
+- Shape 1 boot: the adapter starts, WDDM 2.0, nothing stuck, no 549.
+  The panel stays dark with no sign-in sound: every desktop context is
+  virtual and the user-mode drivers do not create virtual contexts
+  (`CreateContext` refused 21 times, `Wd_PhysicalRefused` 0). Step 3 is
+  not needed: 22631 asks for no physical contexts in this mode.
+- `m5test virt` (SSH): 2829 refused the job (units unverified, no MDL
+  sample); 2830 read page numbers from the RAM map; 2831 decoded them but
+  waited for eight leaves; 2832: PASS. `m5test virt pair`: both processes
+  pass at the same VA. `m5test virt fault`: 22631 refuses the no-access
+  reservation (0xc000000d). Since 2026-12-14 it then writes to a VA that
+  was never mapped: on 2833 the context gets a write fault at that VA
+  (`D3DKMT_DEVICESTATE_PAGE_FAULT`, flags 0x1, no reset flag), twice in a
+  row with a passing `m5test virt` before, between and after, and once
+  while a second process held the same job VA and then passed. Device
+  status OK, no display or TDR event, `Wd_Stuck` none.
+- I1 on the device, 2026-12-14 on 2834 (`wddm-probe set 2000 gpummu
+  stuckflush` = `Wddm2TestStuckFlush` 1, then `m5test virt reset`: a chain
+  of 4 million jobs runs while a second mapping makes VidMm flush the
+  process's address space, and the driver treats that flush as timed
+  out). 22631 answers the fault with `ADAPTER_RESET_REQUIRED` and the
+  held paging fence by resetting the adapter within about a second:
+  event 4101 ("stopped responding and has successfully recovered"), the
+  test's device reads execution state 2 (reset) and its page-fault query
+  fails with STATUS_DEVICE_REMOVED, the paging fence completes,
+  `Wd_CopyHolds` +1, one GPU reset. `m5test virt` passes right after.
+  Twice out of twice with the long chain; a 64 MB chain once ended before
+  the flush (no reset, nothing wrong). A job that links to itself is
+  refused by the GPU (job status 0x58), which the driver reports as an
+  ordinary job fault.
+- Desktop in shape 1, 2026-12-14 (2835 to 2837, Mesa `vita-gpummu-umd`
+  311ea180: Direct3D devices create virtual contexts through the runtime's
+  callbacks; `MW_UMD_ADAPTER_INFO.VirtualMode` picks it):
+  - 2835 (2834's kernel): dwm, LogonUI and a Direct3D test bind "virtual
+    context" and render (330 jobs, none failed, dwm no longer crashes),
+    but the panel stays dark: the session has no display mode (WinDisc
+    1024x768, no primary, no flip). The kernel refused win32k's GDI
+    context (flags 0x6: GdiContext and VirtualAddressing, no private
+    data) as it refuses every virtual context without `MW_VCONTEXT_CREATE`.
+  - 2836 accepts the GDI context: bugcheck 0x3B (0xC0000005) about 8 s
+    into the boot, and the one-shot fallback takes the next boot to 1.3.
+    2837 (presents read `DXGK_PRESENTALLOCATIONINFO`, no address space
+    for a submission without chains): the same bugcheck. The boot journal
+    (`Services\maliwddm\Probe\Boot<n>`) ends at "CreateContext: node 0
+    engine 1 flags 0x00000006" on the GDI device (CreateDevice flags 0x2)
+    with no driver call after it, so the fault is in dxgkrnl after
+    CreateContext returns. No dump: the card has no page file.
+  - Cause, from the crash note (below): dxgmms2's
+    VIDMM_DMA_POOL::CreateDmaBuffer (rva 0x85ad8 in 22631.7714) follows a
+    null global allocation. A GDI context's DMA buffers are mapped into
+    the GPU address space, so they must be allocations of a segment; with
+    `DmaBufferSegmentSet` 0 (system memory) there is none. 2839 answers
+    segment 1 for the virtual GDI context: shape 1 boots, CommitVidPn 1,
+    525 flips and 523 presents in the first minute, dwm 940 virtual
+    submissions, no failed job, `m5test virt` passes beside it.
+  - Crash note: the card writes no dump (volmgr 161, page file present).
+    On a probe boot a bugcheck callback (probe.c) writes the code,
+    parameters, the 0x3B context's pc/lr/x0-x7, the frame chain and module
+    bases into the firmware variable `MaliCrash`; read it from the
+    variable store on the card (offset 0x1550000) after the restart.
+  - The one-shot fallback's confirm counted physical renders only;
+    virtual 3D submissions count from 2840. 2840: live install in shape 1
+    kept the desktop (dwm restarted), two restarts in a row stayed in
+    shape 1 (`WddmProbeConfirmed` 0x2000), desktop look confirmed by the
+    user on 2839.
+  - Programs, 2026-12-14, 2841 to 2849 (UMDs from Mesa `vita-gpummu-umd`
+    311ea180 since 2841):
+    - A second 0x3B at the same dxgmms2 spot when a Direct3D program
+      presented (D3DKMTPresent builds its DMA pool lazily for a user
+      context): 2841 answers segment 1 for every virtual context.
+    - `MwCancelVirtualBind` quarantined the slot of every abandoned bind:
+      all seven slots were gone within a minute, every submission faulted
+      STATUS_DEVICE_BUSY, dwm left with 0x8898008d every 20 s and Explorer
+      made devices in a loop. 2842 quarantines only a bind that timed out.
+    - Under load (Heaven) flushes of idle slots ran over the 50 us command
+      budget and five of seven slots were quarantined in 20 minutes. 2849:
+      1 ms per command, and a quarantined slot whose command has ended is
+      used again (`Wd_AsHealed`). After it `Wd_AsUnusable` stays 0.
+    - Window (blt) presents were dropped, the window black: (a) only
+      `AccessedPhysically` allocations get MAP_APERTURE_SEGMENT, so 2843
+      sets it for every allocation; (b) dxgkrnl leaves NumSrcAllocations
+      and NumDstAllocations 0 for these presents and passes
+      DXGK_PRESENTALLOCATIONINFO entries (32 bytes) in the fixed slots, 1
+      the source and 2 the destination. Reading them as 24-byte
+      DXGK_ALLOCATIONLIST took a non-handle for the destination and
+      stopped the Vita (2846). 2848 reads the 32-byte slots and uses a
+      handle only if it is one of the live allocations.
+    - Results on 2848/2849 in shape 1: Heaven Direct3D 11 (x86, maliumd)
+      2.5 fps score 63 (shape 0: 2.4/59); Heaven OpenGL 4.0 fps score 100
+      (4.1/103); dEQP-VK sample 338/338 and wsi.win32 swapchain 10 pass, 1
+      not supported, through the installed ICD; VLC 1080p HEVC 8-bit and
+      10-bit play with d3d11va (1 and 3 late pictures); no failed job, no
+      fault, dwm never restarted.
+    - A live install re-arms the one-shot fallback: set the probe again
+      (`wddm-probe.cmd set 2000 gpummu`) after the install and before the
+      restart, or the next boot is 1.3. One forced restart after a live
+      install hung (2844).
+    - Rare job faults (0xC0000483, a translation fault in dwm, SearchHost
+      and others; the device was removed and remade, nothing visible),
+      seen once in Heaven and after the user's sleep and TV checks, then
+      on demand by opening and closing Start, Search, quick settings and
+      task view. 2850-2853 record the faulted job (`Wd_Flt*`: image, slot,
+      Jc, age) and search a history of UPDATE_PAGE_TABLE operations for
+      the address: every time it had been unmapped 0.1 to 4 s before and
+      its entry was 0. The shim's address trace (`C:\mali\vatrace`, 2854)
+      showed why: a runtime resource's allocation that Panfrost closed
+      before malikm_shared_destroy went without wvirt_unmap, so its entry
+      stayed in the device's address list; VidMm gave both the handle and
+      the range out again, and the next unmap of the handle found the old
+      entry first and freed a range another buffer had by then. Mesa
+      `vita-gpummu-umd` ac62a0b7 drops an entry whose handle or range
+      comes back; 2855 (maliumd arm64, x64, x86 from it): four runs of the
+      loop, 55738 jobs, no fault (before: faults from the second run on).
+    - 2851 also flushes a bound address space after its tables gained
+      entries (`PtGen`, as Panfrost does after a map). It was not the
+      cause of the faults; kept.
+    - 2856: the test code (page-table update history, `C:\mali\vatrace`)
+      is out; malivk and maligl have the stale-entry fix too. `Wd_Flt*`
+      stays.
+    - The "hung" restarts after a live install were slow ones: 4 min 10 s
+      from the request to the shutdown, most of the time (the event log of
+      December 14 has ten), against 15 s without an install. After the
+      install dwm's render thread still created buffers on the device of
+      the stopped adapter; each failed, and the shim then waited 10 s in
+      wddm_idle for an event that is never signalled. dwm's window thread
+      waited for that thread, winlogon for dwm. Mesa `vita-gpummu-umd`:
+      w_wait_event looks at the device after 250 ms, and a device that no
+      longer answers is not waited for (`lost:` in the log). 2857: dwm free
+      after two live installs, the restarts after them down in under 10 s
+      (before: 247 s on 2856), the loop 0 failed of 28719 jobs before the
+      install; after it the desktop kept drawing (the fault counters are
+      not written until the next restart).
+    - 2858: compute shaders and unordered access views in maliumd (Mesa
+      `vita-gpummu-umd` b2b80611); cstest and indirecttest pass on the
+      installed driver in both shapes, arm64 and x64 programs. The restart
+      after its live install hung for good (reset by the user after 5
+      minutes): services and the event log were down 8 s after the
+      request, the kernel's shutdown events are missing, so this is not
+      the slow dwm above. Cause open. The next restart, without an
+      install before it, took 43 s.
+    - 2859: 11_0 by default, hull and domain shaders, multisampling (Mesa
+      b8c0dce8), lowest backlight level 1. (BC textures are sampled by the
+      GPU; maliumd's CPU decoder is only for a GPU without them.)
+      cstest 60 of 61 through the runtime with no per-app key, arm64 and
+      x64 (coverage-sample fails: SV_Coverage in a per-sample shader at
+      triangle edges), indirecttest 10/10. The restart after its live
+      install was clean (25 s down, 96 s until SSH).
+    - 2860: Heaven with tessellation lost its device on 2859 to a
+      translation fault: the padding between two patches' domain points
+      can name a culled patch, whose coord_allocs entry was an earlier
+      draw's (Mesa 0ad67e4c; cstest tess-stale faults on 2859, passes on
+      2860). Clean restart. Heaven with tessellation still loses the
+      device, now to MW_JOB_TIMEOUT_MS: one vertex/tiler chain over 2 s.
+    - 2861: a draw's empty windows skip their jobs (Mesa 1d445b18): 1920
+      patches at factor 1 took 19 ms, now 8 ms, at factor 4 35 and 24 ms.
+      cstest 61 of 62 through the runtime, arm64 and x86 (coverage-sample).
+      Heaven with tessellation still loses the device to the 2 s limit.
+    - 2862: a batch takes no more draws after 4096
+      patches (Mesa 7728e7d6); cstest tess-long loses the device on 2861
+      and passes on 2862. Every user-mode driver is new (PERF.md, "Draw
+      cost on the CPU"). Loaded directly: cstest 62 of 64 on arm64, x86 and
+      x64 (caps and msaa cannot pass that way), dEQP-VK sample 338/338 on
+      arm64. Installed: cstest 63 of 64 through the runtime, arm64, x86 and
+      x64 (coverage-sample); OpenGL tests as on 2861; Vulkan on x64 and x86
+      not run. Heaven D3D11 without tessellation 3.7 fps, score 93. With
+      it: no time limit any more, but every split batch had a 128 MB
+      varying heap, five failed to allocate and a job faulted
+      (0x664003c3). The restart after the live install hung after the
+      kernel's shutdown event, as on 2858 (reset by the user after 3.5
+      minutes).
+    - 2863: one varying heap for the context, a split after 1024 patches.
+      Installed live, clean restart (103 s), cstest 63 of 64 on arm64, x86
+      and x64 (coverage-sample). Heaven with tessellation drew its scene at
+      1.0-1.6 fps, then in one run of two a job faulted writing at a page
+      start (0x050003c3). Cause: a batch kept the scratch buffer of its
+      first user, so a tessellation kernel's small one served the draws'
+      bigger stacks. It also took 6 MB a batch (384 MB in Heaven).
+    - 2864: scratch buffers belong to the context and
+      grow; shader arrays keep indexed writes (all went to element 0).
+      cstest tess-scratch faults with the old scratch code and passes now;
+      all other cases pass loaded directly, except caps and msaa, which
+      cannot run that way. maliumd only: OpenGL has the old scratch code.
+      Installed live, clean restart (90 s), cstest 65 of 66 on arm64, x86
+      and x64 (coverage-sample). Heaven with tessellation completes: 1.2 fps,
+      score 30 (min 1.0, max 2.7), 112k jobs, none failed. Longest job 97 ms
+      in Heaven, 1.9 s in cstest tess-large (2000 patches at factor 16 into
+      stream output, 16 windows in one chain). The shutdown after the tests,
+      with one clean restart since the live install, hung after the kernel's shutdown event, reset by the user.
+    - 2865: a new job chain after every 4 windows of a
+      tessellated draw (`jm_split_chain`). Longest chain, loaded directly:
+      tess-large 0.49 s; tess-huge (384 patches at factor 64, drawn) 0.63 s,
+      1.49 s on 2864. cstest 65 of 67 (caps, msaa) on arm64, x86 and x64.
+      Past about 450 patches at factor 64 a batch's 128 MB varying heap is
+      full and the rest of the draw is dropped, as before.
+      Installed live; the restart after it hung after the kernel's shutdown
+      event, reset by the user.
+    - 2866: JobSlotOverlap for submissions of one context in shape 1.
+      Installed live December 15: cstest 67 of 68 on arm64, x86 and x64
+      (coverage-sample) with MALIKM_SLOT_OVERLAP unset and 1; Heaven with
+      tessellation 1.3 fps, score 32 both ways; 737k jobs, none failed,
+      longest 0.57 s. 2865's maliumd crashed dwm during the swap (null CPU
+      pointer). The restart ended on the firmware's charge screen, which is
+      dark: not a hang. Before that the UMDs were loaded directly:
+      the tessellator writes points and indices in one pass (1920 patches
+      at factor 8: 80.6 to 14.3 ms), min16float and RelaxedPrecision run in
+      16 bits, Vulkan has VK_KHR_external_memory_win32 and
+      VK_KHR_external_semaphore_win32. Shared buffers open by the size in
+      the allocation's private data, since MW_ESCAPE_ALLOC_INFO is refused
+      here: before, OpenGL's direct present fell back to the copy.
+    - 2867 (2866's kernel driver, Mesa a335fbda): a tessellated draw's index
+      counts are summed in parallel (PERF.md, "Tessellation"); a draw past
+      the varying heap runs over several batches; a failed GPU allocation
+      drops the batch instead of crashing; OpenGL's presenter waits with a
+      high-resolution timer. Installed live December 15, dwm kept its pid,
+      clean restart (87 s). cstest through the runtime: all but
+      coverage-sample on arm64, x86 and x64. cstest loaded directly cannot
+      pass caps and msaa: no kernel driver answers, so MSAA is off.
+    - 2868 (Mesa 9ea64d62): a tessellated window's draw set up by
+      panlib_v7_tess_draw instead of the indirect draw helper; pipeline
+      statistics counted. Heaven fell from 36 to 29: it keeps 18 statistics
+      queries running every frame, and 2868 read the indices of every
+      indexed draw on the CPU and turned on the sample counter (late depth
+      tests). Not for use; still in the driver store.
+    - 2869 (2868's kernel driver, Mesa 199f94ca): the statistics without
+      that cost: no pixel shader count, indirect draws and dispatches not
+      counted, indices read only for strips. Installed live December 16,
+      clean restart (93 s, WDDM 2.0 confirmed). cstest through the runtime:
+      all but coverage-sample on arm64, x64 and x86, pstats included.
+      Heaven with tessellation: score 38, 1.5 fps (max 4.3).
+    - Video look and sleep (power key, short press and back) confirmed by
+      the user on 2849, a TV on HDMI too. Not checked: DirectFlip, 4K.
+- Copy node: every paging job completed; `Wd_CopyHolds` and
+  `Wd_PagingHeld` 0. The restarts that hung after a
+  live install: the slow ones above, fixed in 2857.
+- PanVK on the virtual path (Mesa `vita-gpummu-umd` b547fe8c, the three
+  shipping branches merged plus the shim's virtual mode; arm64, not
+  packaged), 2026-12-13 on 2832: a 338-case dEQP-VK sample (every 20th
+  case that passed in the r1 run: query pool, draw, transform feedback)
+  passes 338/338 in shape 1 (109 s) and 338/338 in shape 0 on the
+  physical path (119 s). Shape 1 counters after the run:
+  `Wd_VirtSubmits3d` 0x1bce (0 before), `Wd_PtRefused`, `Wd_CopyHolds`,
+  `Wd_PagingHeld`, `Wd_PhysicalRefused` 0. The installed drivers stay
+  physical, so the desktop is still dark in shape 1 (P5).
+- OpenGL and a Vulkan window on the virtual path (x64 test builds, Mesa
+  `vita-gpummu-umd` 96175ac5), 2026-12-14 on 2833, the same in shape 1
+  and shape 0: OpenGL 3.3 core context and probe pass, dual-source blend
+  test 210 passes, Vulkan 1.4, geometry-shader test passes, a Vulkan
+  window presents (58 a second vsynced, 583 unsynced). Shape 1 counters:
+  `Wd_VirtSubmits3d` 0x122c, refusals and holds 0. On 2832 the shim had
+  to hide GPU timestamps (OpenGL 3.2, Vulkan 1.3, a 3.3 core context
+  failed): 2833 takes `MW_CMD_JOB_TIMESTAMP` on virtual submissions
+  (`MW_VIRTUAL_TIMESTAMP`). In shape 1 both swap chains fall back to the
+  CPU present: the DXGI present needs a Direct3D 11 device, and the
+  installed Direct3D driver is physical (its 32 MB tiler heap fails with
+  an `MW_ESCAPE_ALLOC_INFO` error in the program's output). P5 fixes it.
+- Loading a test Vulkan driver: the loader ignores `VK_DRIVER_FILES` and
+  `VK_ICD_FILENAMES` from an SSH session and from an S4U task, and takes
+  the driver store's. `deqp-vk --deqp-vk-library-path=<dll>` with a
+  forwarder DLL beside `deqp-vk.exe` that exports `vkGetInstanceProcAddr`
+  as `<driver>.vk_icdGetInstanceProcAddr` works (Windows resolves the
+  forward from the program's folder).
 
 ## 12. What dxgkrnl requires of a 2.0 driver
 
@@ -328,6 +648,18 @@ version. The one 2.x addition is residency (16.10), turned on when
   unconfirmed 2.0 boots in a row, never 2.0 again after a fallback with the
   same build, no fallback unless a limit was reached, the probe's one-shot,
   the stage steps and the confirm thresholds.
+
+`make -C tests/vqueue-host run` (CI) runs the shape 1 job queue: Kick,
+Reap, the AS bind, VirtualFault, SubmitCommandVirtual, the paging marker
+and flush, CreateProcess/DestroyProcess and SetRootPageTable, copied
+unchanged out of the driver by `extract.py`, on a simulated G52 with eight
+address spaces. It checks the P3 gates of section 10.1 marked "host":
+two processes at one VA on two ASes, LRU reuse of AS1-AS7, fault
+containment, ordered rejection, slow and hung binds, FLUSH_TLB at paging
+submit, quarantine, DestroyProcess, unverified PTE units, preemption and
+resume on a bound AS, a full queue, copy-node holds and the three
+resets that end them, completion after the end-of-chain clean. `make -C tests/vqueue-host identity
+BASE=<rev>` checks shape 0 against another revision (section 10.1, G5).
 
 ## 16. Collecting evidence, and the failures found
 

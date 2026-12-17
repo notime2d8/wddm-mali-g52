@@ -32,7 +32,9 @@
  *    between two chains, from Kick (command.c) before the next one
  *    starts, or at once when nothing runs. A chain is bounded by the
  *    driver's 2 s job timeout, so a switch waits at most that long, and
- *    no submission is held back.
+ *    no submission is held back. With JobSlotOverlap (slots_calc.h) two
+ *    chains can run; while a switch waits no second chain is started, so
+ *    the GPU drains and the switch is made with both slots idle.
  */
 #pragma once
 

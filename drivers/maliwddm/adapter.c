@@ -71,6 +71,28 @@ void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
     ZwClose(key);
 }
 
+/* A byte string into the trace key as REG_BINARY (the HDMI EDID, hpd.c
+ * Edid_Raw), so that it can be read with reg query. PASSIVE_LEVEL only. */
+void MwLogBytes(MW_ADAPTER *A, PCWSTR Name, const VOID *Data, ULONG Size)
+{
+    HANDLE key, sub;
+    UNICODE_STRING name, subName = RTL_CONSTANT_STRING(L"maliwddm");
+    OBJECT_ATTRIBUTES oa;
+
+    if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
+        return;
+    InitializeObjectAttributes(&oa, &subName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
+    if (NT_SUCCESS(ZwCreateKey(&sub, KEY_WRITE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
+        RtlInitUnicodeString(&name, Name);
+        (void)ZwSetValueKey(sub, &name, 0, REG_BINARY, (PVOID)Data, Size);
+        (void)ZwFlushKey(sub);
+        ZwClose(sub);
+    }
+    ZwClose(key);
+}
+
 /* The CI run that built this image (0 for a local build): WDK builds are
  * deterministic, so __DATE__ and __TIME__ do not exist. */
 #ifndef MW_BUILD
@@ -401,6 +423,10 @@ static void GpuRailInit(MW_ADAPTER *A)
     high = MwSetting(A, L"GpuClkHigh", MW_CK_SETTING_ABSENT);
     /* Temperature and clock for Task Manager (QAI 24 to 27, 2.x only). */
     A->PerfData = MwSetting(A, L"PerfData", 1);
+    A->AllocOnDemand = MwSetting(A, L"AllocOnDemand", 0);
+    MwLog(A, L"AllocOnDemand", A->AllocOnDemand);
+    A->SegmentBytes = 0;
+    (void)MwSegmentSize(A);
     A->PerfSeen = 0;
 
     RtlZeroMemory(&r, sizeof(r));
@@ -554,7 +580,7 @@ static void ClkApply(MW_ADAPTER *A)
 static BOOLEAN ClkRequest(MW_ADAPTER *A, ULONG Val)
 {
     A->ClkPending = MW_CLK_PENDING | (Val & 0xFFu);
-    if (A->Running) {
+    if (MwChainsRunning(A)) {
         A->ClkDeferred++;
         return FALSE;
     }
@@ -636,7 +662,7 @@ static NTSTATUS GpuClkWrite(MW_ADAPTER *A, ULONG Parent, ULONG Div)
             req.A = A;
             req.Val = MwClkVal(Parent, Div);
             if (!NT_SUCCESS(A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncClkRequest, &req, 0, &ret)) &&
-                !A->Running) {
+                !MwChainsRunning(A)) {
                 /* No interrupt to synchronise with yet (StartDevice
                  * applying the stored GpuClk): nothing runs either. */
                 A->ClkPending = MW_CLK_PENDING | req.Val;
@@ -825,6 +851,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"AdapterLuidLow", StartInfo->AdapterLuid.LowPart);
     MwLog(a, L"AdapterLuidHigh", (ULONG)StartInfo->AdapterLuid.HighPart);
     MwCommandSettings(a);
+    Mw2xRamRanges(a);       /* shape 1: the RAM map for the PTE units check */
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
 #if !MW_RENDER_ONLY
@@ -842,6 +869,9 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
         st = MkGpuInit(&a->Gpu);
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+    /* The timestamp's anchor, before any chain or escape can run. */
+    if (a->GpuUp)
+        MwTimestampStart(a);
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
@@ -870,8 +900,9 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
-    /* Two with HdmiExtend on a DSI boot (hpd.c MwHpdStart decides). */
-    *Sources = MW_RENDER_ONLY ? 0 : (a->Hdmi.Extend ? 2 : 1);
+    /* Two with HdmiExtend on a DSI boot, three with TripleDisplay (hpd.c
+     * MwHpdStart decides). */
+    *Sources = MW_RENDER_ONLY ? 0 : MwSrcCount(a);
     *Children = MW_RENDER_ONLY ? 0 : a->Hdmi.Children;
     MwPcwAttach(a);
     /* zero-copy decode: the callback vdpu383.sys calls (vdecexport.c) */
@@ -953,7 +984,9 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwLog(A, L"Vsyncs", A->Vsyncs);
     MwLog(A, L"Flips", A->Flips);
     MwLog(A, L"FlipCopies", A->FlipCopies);
+    MwLog(A, L"Scan_PadVirFlips", A->PadVirFlips);
     MwLog(A, L"FlipCopySkips", A->FlipCopySkips);
+    MwTimestampStop(A);
     StopGpu(A);
     MwHpdStop(A);
     MwBacklightStop(A);
@@ -1012,8 +1045,27 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID)
-        MwBacklightPower(a, State == PowerDeviceD0);
+    if (Uid != DISPLAY_ADAPTER_HW_ID) {
+        /* Either child waking (the monitor's after a display idle too) used
+         * to light the panel again while the one picture was on HDMI: seen
+         * December 1, 2026, backlight on behind a dark panel. Lit only when
+         * the panel carries a picture. */
+        BOOLEAN on = State == PowerDeviceD0;
+        if (on && a != NULL && a->Hdmi.Dsi && a->Hdmi.WireKind == MW_WIRE_HDMI && !MwDualOn(a))
+            on = FALSE;
+        MwLog(a, L"ChildPowerState", Uid << 8 | (ULONG)State | (on ? 0x10000u : 0));
+        if (a != NULL) {
+            LONG bit = (LONG)(1u << (Uid & 31));
+            if (State == PowerDeviceD0) {
+                InterlockedOr(&a->ChildOnMask, bit);
+                InterlockedAnd(&a->ChildOffMask, ~bit);
+            } else {
+                InterlockedOr(&a->ChildOffMask, bit);
+                InterlockedAnd(&a->ChildOnMask, ~bit);
+            }
+        }
+        MwBacklightPower(a, on);
+    }
     else if (a != NULL) {
         MwScanPower(a, State == PowerDeviceD0);
         MwLog(a, L"AdapterPowerState", (ULONG)State);
@@ -1028,6 +1080,7 @@ static VOID APIENTRY MwResetDevice(IN_CONST_PVOID Context)
 
 static VOID APIENTRY MwUnload(VOID)
 {
+    MwCrashNoteStop();
     MwPcwExit();
     MwBcClose();
 }
@@ -1058,7 +1111,7 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
     BOOLEAN mine = FALSE;
     UNREFERENCED_PARAMETER(MessageNumber);
     MwDdiEnter(&S_Interrupt);
-    if (a->GpuUp && MkIsr(&a->Gpu)) {
+    if (a->GpuUp && MkIsrAs(&a->Gpu, a->RunningAs != 0 ? a->RunningAs : a->OvAs)) {
         a->LastIsrTick = t0;
         (void)MwJobInterrupt(a);
         mine = TRUE;
@@ -1162,6 +1215,13 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
         caps->SupportNonVGA = TRUE;
     if (FITS(size, DXGK_DRIVERCAPS, SupportSmoothRotation))
         caps->SupportSmoothRotation = TRUE;
+    /* DirectFlip (setting, default 0): DWM may flip an application's
+     * full-screen flip-model buffer itself instead of composing it, when
+     * the UMD's CheckDirectFlipSupport agrees. The buffer is then scanned
+     * out like a primary (scanout.c, MW_ALLOC_SCANOUT) or copied like one.
+     * The segment carries the DirectFlip flag to match (memory.c). */
+    if (MwDirectFlipPart(A, MW_DFLIP_PART_CAPS) && FITS(size, DXGK_DRIVERCAPS, SupportDirectFlip))
+        caps->SupportDirectFlip = TRUE;
     /* WddmProbe only: the copy node, and GpuMmu in shape 1 (wddm2x.c). */
     Mw2xDriverCaps(A, caps, size);
     return STATUS_SUCCESS;
@@ -1188,6 +1248,18 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
     D->Count = MW_GPU_PARAMS;
     D->Valid = (1ULL << 41) - 1;                 /* 0..40 */
     D->Valid |= 1ULL << 44;
+    /* The timestamp's rate as measured against CNTVCT (timestamp.h): on
+     * the RK3576 it is not CNTFRQ_EL0, which 7.11.47.2740 reported. None
+     * measured (too soon after StartDevice, or out of range): no timer
+     * queries for this caller, as with a KMD that has none. */
+    ULONG64 cycles = 0;
+    const ULONG64 hz = A->GpuUp ? MwTimestampInfo(A, &cycles) : 0;
+    if (hz != 0) {
+        D->Value[MW_GPU_TIMESTAMP_PARAM] = cycles;
+        D->Value[MW_GPU_TIMESTAMP_FREQUENCY_PARAM] = hz;
+        D->Valid |= (1ULL << MW_GPU_TIMESTAMP_PARAM) |
+                    (1ULL << MW_GPU_TIMESTAMP_FREQUENCY_PARAM);
+    }
     if (!A->GpuUp)
         D->Valid = 0;
 }
@@ -1216,7 +1288,7 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                    (MwSetting(A, L"UmdVp9Mpp", 0) & 3) << 18 |
                    (MwSetting(A, L"UmdVideoZeroCopy", 1) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY);
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
-    u.VirtualMode = 0;                  /* WDDM 1.3, physical (WDDM2.md P2 sets it) */
+    u.VirtualMode = MwGpuMmu() ? MW_VIRTUAL_ADDRESSING | MW_VIRTUAL_TIMESTAMP : 0u;
     u.KmdBuild = MW_BUILD;
     u.Msaa = MwSetting(A, L"UmdMsaa", 1);
     /* UmdRedirect: every process at WDDM 2.x since 2026-11-27. Without
@@ -1237,6 +1309,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * docs/CHROMIUM-VIDEO.md). 0 turns it off. Read at each query like
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11", 1) == 1 ? 1 : 0;
+    /* DirectFlip: as read at the start, like the caps it goes with. */
+    u.DirectFlip = MwDirectFlipOn(A) ? 1 : 0;
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;
@@ -1515,6 +1589,10 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
+    /* JobSlotOverlap, as read at the adapter's start (command.c): the KMD
+     * takes MW_CMD_FLAG_OVERLAP and starts such chains beside another. */
+    if (A->SlotOverlap != MW_OVERLAP_OFF)
+        f |= MW_UMD_FLAG_SLOT_OVERLAP;
     return f;
 }
 
@@ -1727,11 +1805,15 @@ static void TempRead(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
         MmUnmapIoSpace(reg, PAGE_SIZE);
 }
 
-static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
+/* Size: the caller's buffer, at least MW_PERF_V1_SIZE (a version 1
+ * m5test); the version 2 fields are written only when it reaches them. */
+static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D, ULONG Size)
 {
     NTSTATUS st;
 
-    RtlZeroMemory((PUCHAR)D + sizeof(D->Code), sizeof(*D) - sizeof(D->Code));
+    if (Size > sizeof(*D))
+        Size = sizeof(*D);
+    RtlZeroMemory((PUCHAR)D + sizeof(D->Code), Size - sizeof(D->Code));
     D->Version = MW_PERF_VERSION;
     D->PerfHz = A->PerfHz;
     for (ULONG i = 0; i < MW_PERF_DDIS; i++) {
@@ -1747,7 +1829,7 @@ static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     D->DpcCount = A->DpcCount;
     D->DpcTicks = A->DpcTicks;
     D->DpcMaxTicks = A->DpcMaxTicks;
-    st = MwPerfSnapshot(A, D);
+    st = MwPerfSnapshot(A, D, Size);
     if (A->GpuUp)
         GpuClkRead(&D->ClkSel165, &D->GpuHz);
     else
@@ -1775,12 +1857,20 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_ALLOC_INFO_DATA))
             return STATUS_INVALID_PARAMETER;
         return MwEscapeAllocInfo(a, Esc, (MW_ESCAPE_ALLOC_INFO_DATA *)Esc->pPrivateDriverData);
+    case MW_ESCAPE_READ:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_READ_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwEscapeRead(a, Esc, (MW_ESCAPE_READ_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_VDEC_EXPORT:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_VDEC_EXPORT_DATA))
             return STATUS_INVALID_PARAMETER;
         return MwEscapeVdecExport(a, Esc, (MW_ESCAPE_VDEC_EXPORT_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_VDEC_CALL:
         return MwEscapeVdecCall(a, Esc);
+    case MW_ESCAPE_TIMESTAMP:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_TIMESTAMP_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwEscapeTimestamp(a, Esc);
     case MW_ESCAPE_GPU_INFO:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_INFO_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -1812,9 +1902,9 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         return MwScanSet(a, (MW_ESCAPE_SCANOUT_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_PERF:
-        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_PERF_DATA))
+        if (Esc->PrivateDriverDataSize < MW_PERF_V1_SIZE)
             return STATUS_INVALID_PARAMETER;
-        return EscapePerf(a, (MW_ESCAPE_PERF_DATA *)Esc->pPrivateDriverData);
+        return EscapePerf(a, (MW_ESCAPE_PERF_DATA *)Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
     case MW_ESCAPE_UMD:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_UMD_DATA))
             return STATUS_INVALID_PARAMETER;
@@ -1855,6 +1945,10 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         MwLog(a, L"T_Rotation", a->RotDeg);
         MwLog(a, L"T_RotFlipCopies", a->RotFlipCopies);
         MwLog(a, L"T_RotPresents", a->RotPresents);
+        /* A mounted panel (panelrot_calc.h): the rotations offered now
+         * (bit n is n * 90 degrees) and how many were refused. */
+        MwLog(a, L"T_PanelRotMask", MwPanelRotMask(a));
+        MwLog(a, L"T_PanelRotRefused", (ULONG)a->PanelRefused);
         /* The DSI panel's backlight (backlight.c): Windows' level, the
          * DUTY written last, and how many levels and ramps there were. */
         MwLog(a, L"T_BacklightLevel", a->BlVa != NULL ? a->BlLevel : 0);
@@ -1922,6 +2016,35 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         MwLog(a, L"T_ScanFaults", a->ScanFaults);
         MwLog(a, L"T_ScanFaultAddr", a->ScanFaultAddr);
         MwLog(a, L"T_ScanAutoOff", a->ScanAutoOff);
+        /* DirectFlip: the setting, its slots, MW_ALLOC_SCANOUT surfaces
+         * entered and refused for want of a slot, flips to a surface that
+         * is not a primary (DWM's direct flips) and those shown in RGBA. */
+        MwLog(a, L"T_DirectFlip", (a->DirectFlip ? 1u : 0) | a->ScanDfSlots << 4);
+        MwLog(a, L"T_DfMaps", a->DfMaps);
+        MwLog(a, L"T_DfNoSlot", a->DfNoSlot);
+        MwLog(a, L"T_FlipsDirect", a->FlipsDirect);
+        MwLog(a, L"T_DfRgbaFlips", a->DfRgbaFlips);
+        /* DirectFlip's slots (dflip_calc.h): buffers entered at their first
+         * flip, slots given up for them, buffers not entered at map for
+         * their size, direct flips the copy thread showed after such an
+         * entry, direct flips copied and left on the previous picture
+         * (DirectFlipCopyMs), the last refusal at entry (MW_DF_WHY_*) and
+         * the last direct flip the window did not go onto at once (why |
+         * 0x100 SCANOUT | 0x200 resident | 0x400 slot address, its flags,
+         * W << 16 | H, pitch). */
+        MwLog(a, L"T_DfLateMaps", a->DfLateMaps);
+        MwLog(a, L"T_DfEvicts", a->DfEvicts);
+        MwLog(a, L"T_DfSkipSize", a->DfSkipSize);
+        MwLog(a, L"T_DfLateFlips", a->DfLateFlips);
+        MwLog(a, L"T_DfCopies", a->DfCopies);
+        MwLog(a, L"T_DfCopyDrops", a->DfCopyDrops);
+        MwLog(a, L"T_DfMapWhy", a->DfMapWhy);
+        MwLog(a, L"T_DfFlipWhy", a->DfFlipWhy);
+        MwLog(a, L"T_DfFlipFlags", a->DfFlipFlags);
+        MwLog(a, L"T_DfFlipWH", a->DfFlipWH);
+        MwLog(a, L"T_DfFlipPitch", a->DfFlipPitch);
+        MwLog(a, L"T_ScanFaultRetry", a->ScanRetrySec);
+        MwLog(a, L"T_ScanRetries", a->ScanRetries);
         MwLog(a, L"T_ScanLastRefusedW", a->ScanLastW);
         MwLog(a, L"T_ScanLastRefusedH", a->ScanLastH);
         MwLog(a, L"T_ScanLastRefusedPitch", a->ScanLastPitch);
@@ -2130,6 +2253,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     /* WDDM 1.3 unless the WddmProbe setting asks for another (version.c). */
     MwVersionInit(RegistryPath);
+    if (MwWddmProbe != 0 && MwGpuMmu())
+        MwCrashNoteInit();      /* test boots: the crash data a dump would have (probe.c) */
     init.Version = MwDdiInterface;
     init.DxgkDdiAddDevice = MwAddDevice;
     init.DxgkDdiStartDevice = T_StartDevice;

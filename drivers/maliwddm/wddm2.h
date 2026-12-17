@@ -41,6 +41,8 @@ NTSTATUS MwQueryPhysicalAdapterCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINF
 
 /* version.c: the probe's other settings (Services\maliwddm\Parameters). */
 extern ULONG MwProbeWatchdog;           /* ProbeWatchdog: the watchdog on 1.3 too */
+void MwCrashNoteInit(void);
+void MwCrashNoteStop(void);
 extern ULONG MwProbeUart;               /* ProbeUart: watchdog lines on the debug UART */
 extern ULONG64 MwProbeUartBase;         /* ProbeUartBase: default UART0, 0x2AD40000 */
 
@@ -86,9 +88,11 @@ void MwRing(ULONG Code, ULONG64 A, ULONG64 B);
 /* wddm2x.c: the 2.x shapes (Services\maliwddm\Parameters\Wddm2Shape). */
 #define MW_SHAPE_PHYSICAL   0   /* physical mode, a copy node as the paging node */
 #define MW_SHAPE_GPUMMU     1   /* the same and GpuMmu (VA caps, page tables) */
+extern ULONG MwGpuMmuPtSegment;         /* obsolete shape 1 diagnostic (0 is system memory) */
 extern ULONG MwWddm2Shape;
-extern ULONG MwGpuMmuPtSegment;         /* GpuMmuPtSegment: segment of the page tables (default 1) */
 extern ULONG MwPagingMarker;            /* PagingMarker: 8 bytes into a paging DMA buffer (default 1) */
+extern ULONG MwWddm2VirtualOnly;        /* Wddm2VirtualOnly: shape 1 refuses physical user contexts (default 0) */
+extern ULONG MwWddm2TestStuckFlush;    /* Wddm2TestStuckFlush: TEST, a paging flush of a running chain's AS counts as timed out (I1; default 0) */
 extern ULONG MwWddm2AcquireHandle;      /* Wddm2AcquireHandle: AcquireHandleData at 2.x (default 1) */
 extern ULONG MwWddm2RotOffset;          /* Wddm2RotOffset: Offset0 on every path at 2.x (default 1) */
 extern ULONG MwWddm2PowerDdis;          /* Wddm2PowerDdis: CalibrateGpuClock, SetStablePowerState at 2.x (default 1) */
@@ -98,6 +102,7 @@ extern ULONG MwWddm2PowerDdis;          /* Wddm2PowerDdis: CalibrateGpuClock, Se
 
 ULONG MwNodeCount(void);
 BOOLEAN MwGpuMmu(void);
+void Mw2xRamRanges(MW_ADAPTER *A);
 NTSTATUS MwCopyNodeSubmit(MW_ADAPTER *A, ULONG Fence);
 ULONG MwCopyNodeFence(void);
 NTSTATUS MwCopyNodePreempt(MW_ADAPTER *A, ULONG PreemptionFence);
@@ -114,6 +119,7 @@ DXGKDDI_CALIBRATEGPUCLOCK MwCalibrateGpuClock;
 DXGKDDI_SETSTABLEPOWERSTATE MwSetStablePowerState;
 BOOLEAN Mw2xPagingOp(MW_ADAPTER *A, DXGKARG_BUILDPAGINGBUFFER *Arg);
 NTSTATUS Mw2xPagingFill(DXGKARG_BUILDPAGINGBUFFER *Arg);
+NTSTATUS MwBuildVirtualPagingMarker(DXGKARG_BUILDPAGINGBUFFER *Arg);
 void Mw2xCounters(ULONG *Out, ULONG Count);
 void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R);
 void Mw2xBcQai(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info, NTSTATUS St);

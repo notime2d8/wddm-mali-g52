@@ -107,14 +107,19 @@ ULONG MwWddm2Shape = MW_SHAPE_PHYSICAL;
 ULONG MwWddm2Budget = 1;
 ULONG MwWddm2LocalBudget = 1;
 MW2_PLAN MwPlan;
-ULONG MwGpuMmuPtSegment = 1;
+ULONG MwGpuMmuPtSegment = 0;
 ULONG MwPagingMarker = 1;
 ULONG MwWddm2PowerDdis = 1;
 ULONG MwWddm2RotOffset = 1;
 ULONG MwWddm2AcquireHandle = 1;
+ULONG MwWddm2VirtualOnly = 0;
+ULONG MwWddm2TestStuckFlush = 0;
 
 static volatile LONG ProbeRenders;
 static volatile LONG ProbeConfirmed;
+/* This boot retries the default after a fallback (wddm2plan.h): its
+ * confirm deletes the fallback. */
+static BOOLEAN ProbeRetry;
 
 /* "<service key>\Parameters", kept from DriverEntry for the confirm. */
 static WCHAR ParamsBuf[512];
@@ -206,11 +211,13 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     MwWddm2Shape = ParamRead(L"Wddm2Shape", MW_SHAPE_PHYSICAL);
     MwWddm2Budget = ParamRead(L"Wddm2Budget", 1);
     MwWddm2LocalBudget = ParamRead(L"Wddm2LocalBudget", 1);
-    MwGpuMmuPtSegment = ParamRead(L"GpuMmuPtSegment", 1);
+    MwGpuMmuPtSegment = ParamRead(L"GpuMmuPtSegment", 0);
     MwPagingMarker = ParamRead(L"PagingMarker", 1);
     MwWddm2PowerDdis = ParamRead(L"Wddm2PowerDdis", 1);
     MwWddm2RotOffset = ParamRead(L"Wddm2RotOffset", 1);
     MwWddm2AcquireHandle = ParamRead(L"Wddm2AcquireHandle", 1);
+    MwWddm2VirtualOnly = ParamRead(L"Wddm2VirtualOnly", 0);
+    MwWddm2TestStuckFlush = ParamRead(L"Wddm2TestStuckFlush", 0);
 
     /* The decision itself is wddm2plan.h's, checked by tests/wddm2-host. */
     in.Want = ParamRead(L"WddmProbe", 0);
@@ -225,6 +232,8 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     in.Stage = ParamRead(L"WddmProbeStage", 0);
     in.HardMisses = ParamRead(L"WddmProbeHardMisses", 0);
     in.SoftMisses = ParamRead(L"WddmProbeSoftMisses", 0);
+    in.BackBoots = ParamRead(L"WddmProbeBackBoots", 0);
+    in.Retries = ParamRead(L"WddmProbeRetries", 0);
     Mw2BootDecide(&in, &out);
     /* How the last armed boot ended, when it never confirmed, and the
      * misses in a row (wddm2plan.h): kept whatever is decided. */
@@ -234,6 +243,15 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
         ParamWrite(L"WddmProbeHardMisses", out.HardMisses);
     if (out.SoftMisses != in.SoftMisses)
         ParamWrite(L"WddmProbeSoftMisses", out.SoftMisses);
+    if (out.BackBoots != in.BackBoots)
+        ParamWrite(L"WddmProbeBackBoots", out.BackBoots);
+    if (out.Retries != in.Retries)
+        ParamWrite(L"WddmProbeRetries", out.Retries);
+    /* A retry of the default after a fallback that never confirmed: 1.3
+     * again, and a longer wait before the next (WddmProbeRetries). */
+    if (out.RetryFailed)
+        ParamWrite(L"WddmProbeArmed", 0);
+    ProbeRetry = out.Retry != 0;
     if (Mw2Wanted(in.Want, in.Default) == MW2_WDDM_1_3)
         MwWddmFallbackReason = MW2_REASON_FORCED;
     else if (out.Result == MW_PROBE_STAYED_BACK)
@@ -344,6 +362,16 @@ void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN
     ParamWrite(L"WddmProbeConfirmed", MwWddmProbe);
     ParamWrite(L"WddmProbeHardMisses", 0);
     ParamWrite(L"WddmProbeSoftMisses", 0);
+    if (ProbeRetry) {
+        /* A retry after a fallback confirmed: the fallback is over. */
+        ParamDelete(L"WddmProbeFellBack");
+        ParamDelete(L"WddmProbeFellBackBuild");
+        ParamDelete(L"WddmProbeFellBackBoot");
+        ParamDelete(L"WddmProbeFellBackReason");
+        ParamDelete(L"WddmProbeBackBoots");
+        ParamDelete(L"WddmProbeRetries");
+        MwBc("the retry after a fallback confirmed: the fallback is deleted");
+    }
     MwBc("confirmed: %u renders, %u presents, %u s up; WddmProbeArmed cleared%hs", (ULONG)ProbeRenders,
          Presents, Seconds, MwWddmDefault ? "; the journal ends here (the default)" : "");
     /* A daily-driver boot: nothing more into the registry journal. */

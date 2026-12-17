@@ -93,7 +93,9 @@ presenting a rendered-into primary). None is needed today.
   on this SoC). The IOMMU's registers (`0x27D07E00`, `0x27D07F00`) are
   read.
 - An IOMMU fault while a primary is shown turns scan-out off and puts the
-  window back on the framebuffer (`MwScanCheck`, every 8th vsync).
+  window back on the framebuffer (`MwScanCheck`, every 8th vsync). It stays
+  off for the start unless `ScanFaultRetry` is set; the copy thread writes
+  each turn-off to the trace as `Scan_AutoOff` and `Scan_FaultAddr`.
 - Leaving D0 turns translation off first, so a restart or the bugcheck
   screen finds the VOP2 reading physical addresses.
 - While the source is invisible (display off) the window shows the
@@ -277,7 +279,7 @@ four) and `TdrCount`.
 | Field | Meaning |
 |---|---|
 | `Node` | 0 3D, 1 the copy node, 0xFFFFFFFF adapter-wide |
-| `Running`, `Slot`, `RunMs` | a chain on the GPU, its slot, for how many ms |
+| `Running`, `Slot`, `RunMs` | a chain of the head submission on the GPU (bit 0), its slot, for how many ms; bit 1 (value 2 or 3): a chain of the next submission ran beside it on slot 1 (`JobSlotOverlap`) |
 | `JsStatus`, `JsHeadLo`, `JsTailLo`, `JobRaw`, `JobPending` | JS_STATUS, JS_HEAD/JS_TAIL, JOB_INT_RAWSTAT, and what the ISR collected but nothing reaped |
 | `QCount`, `HeadFence`, `HeadNext`, `HeadCount`, `HeadStarted`, `HeadAgeMs` | the driver's queue and its head submission |
 | `LastSubmitted`, `LastCompleted` | the fences |
@@ -314,6 +316,81 @@ fence of the packet aborted mid-execution.
 reset adds nothing. A low "% busy" after a TDR therefore means chains
 really ran that little.
 
+## Two job slots
+
+The Mali-G52 has two job slots that run side by side: slot 0 for fragment
+chains, slot 1 for vertex/tiler and compute chains. Until 7.11.47.2774 the
+driver ran one chain at a time. FurMark at 1280x720 (GPU-bound, about
+2 frames a second) shows why that matters: each frame is a 150 ms
+vertex/tiler chain and then a 300 ms fragment chain, and frame N+1's
+vertex/tiler chain waits for frame N's fragment chain (busy 88% = 64%
+fragment + 24% vertex/tiler).
+
+Since 2774 the driver can start the next submission's chain on slot 1
+while the head submission's last chain, a fragment chain, runs on slot 0.
+Setting `JobSlotOverlap`:
+
+| Value | What may overlap |
+|---|---|
+| 0 | nothing: one chain at a time, as before 2774 |
+| 1 (default) | a chain the UMD marked `MW_CMD_FLAG_OVERLAP` (maliwddm_abi.h). The KMD hands out `MW_UMD_FLAG_SLOT_OVERLAP` so the UMD knows it may. No UMD marks chains yet, so today this behaves as 0 |
+| 2 | as 1, and also an unmarked chain when the two submissions come from different dxgkrnl devices. For tests only |
+
+Why the KMD does not overlap unmarked chains of one process: Panfrost has
+one tiler heap per device (128 MB for OpenGL, `dev->tiler_heap`), and every
+batch's `TILER_HEAP` descriptor starts at the heap's bottom (pan_jm.c,
+`jm_emit_tiler_desc`). Frame N+1's tiler, run beside frame N's fragment
+chain, writes its polygon lists over the ones frame N's fragment chain is
+reading. pan_jm.c holds a lock for the same reason between contexts. A
+later vertex or compute chain can also read what the earlier fragment
+chain renders. Linux panfrost does not overlap these either: each job
+takes every BO it lists, the tiler heap among them, for writing
+(`panfrost_acquire_object_fences`), and a job on one slot waits for the
+other slot's job that last used a BO it shares. Both slots run at once
+there only for jobs with no BO in common. panvk's kbase backend overlaps
+frames by giving consecutive batches different heaps from a ring, with a
+dependency on the last fragment job of the heap it reuses
+(`panvk_kbase_select_heap`). A UMD that does that on Windows can mark its
+tiler chains.
+
+In shape 1 (GpuMmu) a context's chains share its address space, so from
+7.11.47.2866 the next submission of the same context may run beside the
+head (`OvSameAs`), never another context's. The UMDs mark chains there with
+`MALIKM_SLOT_OVERLAP=1` (off by default): batches take tiler heaps in turn,
+and a chain that reads what the one before writes is not marked. Not run on
+hardware yet.
+
+What the KMD keeps either way:
+
+- A render's chains run one after another, in order. The UMD puts a
+  batch's vertex/tiler and fragment chains in one render and nothing in
+  the chains orders them.
+- Only the shape above: the head has started all its chains and runs its
+  fragment chain; the next submission's next chain is on slot 1. The
+  head's chain never waits for the other one.
+- Fences complete in submission order. A later submission whose chains
+  finish first completes after the head.
+- A preemption request or a clock change waiting stops new overlap, so the
+  GPU drains: the clock is written with nothing running on either slot,
+  and a preemption is answered with nothing running. With `TimeSlice` set,
+  a head whose next submission has a chain running or done beside it is
+  not soft-stopped (only one submission per context is handed back part
+  way).
+- A chain that fails, faults or times out takes the chain beside it with
+  it (the GPU is reset either way; an MMU fault does not say which slot
+  caused it), and both submissions drop their remaining chains, as a
+  failed submission always has. `OverlapAborts` counts the second chain.
+- The overlap chain holds its own timestamp counter reference; a reset
+  stops both slots.
+
+`m5test prof` reads busy time as the time at least one chain ran and adds
+the time both slots ran and the overlap counts; `m5test ring` marks
+overlap chains 0x1000. "% busy" (PCW) and `\Callback\VitaGpuBusy` count
+the time at least one chain ran, so they never pass 100%.
+
+The decision and the busy time are in `slots_calc.h`, with a model of
+the queue in `tests/slots-host`.
+
 ## Tools
 
 All from `m5test.exe` (artifact `m3test-arm64`) unless noted. None of
@@ -323,8 +400,8 @@ them submits GPU work.
 |---|---|
 | `m5test` | the build |
 | `m5test perf [s]` | flips, copies against scan-outs and why, flip to shown, vsync gaps, jobs and their time, preemption, blt presents, the switches, and per process the UMD's copies, uploads, maps, read-back presents, waits for idle and `submit (pfnRenderCb)` (renders a second, BOs in each, CPU in the runtime's render call) |
-| `m5test prof [s]` | default 5 s: GPU clock from CON165; TSADC channels 0 to 5; CPU time in each driver DDI, the ISR and the DPC; allocation-list entries per render; GPU pages mapped a second; GPU busy by slot with a histogram of chain times; submission to completion; bubbles (GPU idle between a chain's end and the next queued one's start); collected by interrupt or poll timer; completion to DPC; queue depth at submission; the preemption line |
-| `m5test ring [csv]` | the last 128 chains: fence, slot, flags (0x400 found by the poll timer, 0x800 not its submission's first chain), status, submit, start and end in us, queued and run time |
+| `m5test prof [s]` | default 5 s: GPU clock from CON165; TSADC channels 0 to 5; CPU time in each driver DDI, the ISR and the DPC; allocation-list entries per render; GPU pages mapped a second; GPU busy by slot with a histogram of chain times; submission to completion; bubbles (GPU idle between a chain's end and the next queued one's start); collected by interrupt or poll timer; completion to DPC; queue depth at submission; the preemption line. From 2774: busy as the time either slot ran, the time both did, and the `JobSlotOverlap` counts |
+| `m5test ring [csv]` | the last 128 chains: fence, slot, flags (0x400 found by the poll timer, 0x800 not its submission's first chain, 0x1000 started beside another submission's chain), status, submit, start and end in us, queued and run time |
 | `m5test clk` | `GpuClkHigh` and where it came from, the supply and its source, the highest point allowed, what 702 MHz needs, the guard (on, hotter reading, held, held/released counts), switches and how many waited for a chain |
 | `m5test clk <parent> <div> [keep]` | set the clock (parent 0 GPLL, 1 CPLL, 3 SPLL); `keep` stores it as `GpuClk`; `m5test clk 0 2 keep` is 594 MHz, `m5test clk 3 1` is 702 MHz; `m5test clk forget` deletes the stored value |
 | `m5test mem` | GPU memory maliwddm allocated, total and per process, resident share, next to Windows' working set and private bytes |
@@ -370,6 +447,71 @@ waits instead of waiting for the GPU to go idle. Without it each of
 Panfrost's zero-timeout busy checks waits for everything the device
 submitted; `wait-bo ... timeout 0 ns (not kept)` lines in the slow log
 show what that costs.
+
+## Draw cost on the CPU (2026-12-15)
+
+Heaven (D3D11, x86, no tessellation) ran at 2 fps with the GPU 33 to 41 %
+busy: one emulated thread was the limit, and 72 % of it was in maliumd.
+`cstest updates` (a Direct3D 11 test program, not in this repository) measures it: processor time of a
+draw with three constant updates.
+
+| | arm64 | x64 | x86 |
+|---|---|---|---|
+| 2861 | 33 us | not measured | 95 us |
+| tracing, linear BO searches and counters off the path (Mesa 1eeff270) | 19 | | 50 |
+| small constant buffers in ordinary memory (2c663199) | 2.1 | 15 | 17 |
+| descriptors put together on the stack, constants copied by runs | 2.3 | 3.7 (ARM64EC) | 12 |
+
+- Emulated x86 and x64 code pays for x86 memory ordering: a store of up to
+  4 bytes is 14 ns in ordinary memory and 67 ns in GPU memory (native: 1),
+  a load 10 and 112 ns. The stack is free, and 16-byte SSE stores cost 2 ns
+  anywhere. `pan_store.h` uses that in the x86 build. Volatile metadata
+  (MSVC `/volatileMetadata`) made no difference.
+- x64 programs can load an ARM64EC maliumd as `maliumd_x64.dll`: the driver
+  then runs natively. x86 has no such thing.
+- The per-process counts of `m5test perf` need a file `C:\mali\count` (or
+  `slow`) when the process starts.
+- Heaven on 2862: 3.7 fps, score 93 (2825: 2.4, 59), GPU 54 % busy, the
+  driver 28 % of its thread. The rest is Heaven's own emulated code.
+- GPU units at 700 MHz (gpubench): blended fill 3.7 Gpix/s, bilinear
+  3.4 Gtex/s, trilinear 1.8 to 2.0, RGBA16F trilinear 0.8, RGBA16F fill 1.1,
+  tessellated triangles 4 to 7 M/s, a render target switch 0.19 ms. 16-bit
+  maths gains nothing.
+
+## Tessellation (2867)
+
+Stages of a draw of patches, from timestamp jobs between them (cstest
+tess-stages, 960 patches at factor 1, 700 MHz), in us:
+
+| | vertex | hull | counts | window | tessellate | helper | domain | tiler |
+|---|---|---|---|---|---|---|---|---|
+| 2866 | 12 | 165 | about 450 | about 2100 | 125 | 168 | 90 | 16 |
+| 2867 | 12 | 167 | 40 | 71 | 132 | 168 | 90 | 16 |
+
+- One GPU thread waits about 1 us for each memory access it depends on.
+  Never loop over patches or jobs in one thread: the window kernel did
+  (2.2 us a patch, culled ones too). Groups of 16 are summed in parallel.
+- The indirect draw helper (168 us a draw, whatever its size: it read and
+  wrote whole descriptors one after another) is replaced by
+  panlib_v7_tess_draw in 2868/2869, which stores only the words that
+  change: a whole draw records 0.15-0.2 ms faster in cstest tess-stages.
+- Heaven (normal tessellation, 1280x720) on 2867: 1.4 fps, score 36 (2866:
+  1.3, 32). Counted with a frame-counting tool (not in this repository): most frames have
+  200-530 tessellated draws and 250,000-530,000 patches, and take 0.45-2.5 s;
+  frames with 5 such draws (12,000 patches) take 0.2-0.35 s. By the stage
+  times above, 340,000 patches cost about 60 ms hull, 45 ms tessellate and
+  30 ms domain at factor 1, and 430 draws about 70 ms of draw helper. These
+  are estimates, and they do not add up to the whole difference.
+- Pipeline statistics (2869): counted, except pixel shader invocations and
+  indirect draws. Heaven keeps 18 of these queries running every frame, so
+  they must cost nothing: 2868 read every indexed draw's indices on the CPU
+  (Direct3D marks all of them as restarting) and used the sample counter,
+  which makes the depth test late for shaders that discard; Heaven fell to
+  29. Heaven on 2869: score 38, 1.5 fps, min 1.1, max 4.3 (2867: 36, 1.4,
+  max 3.8). Its frames: 1,650 draws, 370 tessellated, 270,000 patches,
+  3 million domain shader invocations, 4-5 million primitives.
+- OpenGL's presenter slept with Sleep(1), up to 15 ms, when Direct3D's copy
+  took longer than 64 spins: 1280x720 went from 145 to 440-490 fps.
 
 ## How to collect evidence
 
@@ -433,7 +575,8 @@ After a TDR:
   staging buffers with explicit cache maintenance, skipping a redundant
   start-of-chain cache flush.
 - Not done on purpose: running a vertex/tiler chain beside a fragment
-  chain (Panfrost shares one tiler heap between batches); the PVTPLL path
+  chain without the UMD's word for it (Panfrost shares one tiler heap
+  between batches; see "Two job slots"); the PVTPLL path
   (this TF-A ignores the OTP correction, and Windows has no SCMI client);
   raising `vdd_gpu_s0` above 775 mV for 800 to 950 MHz (can damage the
   chip; if ever done: never above 850 mV nor 950 MHz, 6.25 mV steps read

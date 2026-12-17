@@ -109,7 +109,8 @@ static void give_target(unsigned slot, unsigned decode_index, unsigned w, unsign
     if (!zero_copy)
         return;
     if (!tex) {
-        tex_stride = align_to(w, 64);
+        /* NV15 (HEVC Main 10): 4 samples in 5 bytes */
+        tex_stride = align_to(opts.depth10 ? (w * 10 + 7) / 8 : w, 64);
         tex_rows = tex_rows_align ? align_to(h, tex_rows_align) : align_to(h, 64) + 64;
         tex_layer = align_to(tex_stride * tex_rows * 3 / 2, 4096);
         tex_pages = (unsigned)(tex_layer * TEX_SLICES / 4096);
@@ -233,6 +234,9 @@ static int hevc_cb(void *ctx, const HevcPicture *pic)
     int rc;
     (void)ctx;
 
+    /* a Main 10 decoder for a 10-bit stream, as a player picks it */
+    if (!dec)
+        opts.depth10 = V383_HEVC_BIT_DEPTH_LUMA_MINUS8(&pp) != 0;
     if (make_decoder(VDEC_CODEC_HEVC, pic->width, pic->height))
         return -1;
     pp.StatusReportFeedbackNumber = pic->decode_index + 1;

@@ -1,19 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * DisplayPort over USB-C (UsbcDp, docs/USBC-DP.md): the DW DP controller
- * (DP0), the DP half of the USBDP PHY and VOP2 VP1, for a second display
- * next to HDMI on VP0. Off unless the UsbcDp Device Parameter is 1, and
- * then only on an HDMI boot whose firmware entered DisplayPort Alt Mode
- * (edk2-rk3576 docs/usbc-dp.md, setup option "USB-C DisplayPort"); the
- * firmware leaves PD_VO1 up, the controller's clocks on, two DP lanes
- * muxed and enabled in the PHY and the controller's HPD forced high.
- *
- * What runs here is what mainline Linux runs in dw-dp.c and in
- * phy-rockchip-usbdp.c's DP phy_configure, polled: AUX (native and I2C over
- * AUX for the EDID), link training (clock recovery, channel equalisation,
- * rate fallback), the video stream; and VP1 with Esmart1, dclk_vp1 from
- * VPLL. Every register value comes from dp_calc.h, which tests/dp-host
- * checks. NOT RUN ON HARDWARE.
+ * and the DP half of the USBDP PHY. Firmware enters Alt Mode, powers VO1,
+ * and hands off two DP lanes with HPD forced high. DP uses VP0 when the
+ * panel is on a different port, VP1 with HDMI or a panel on VP0, and VP2
+ * next to the panel on VP1 and HDMI on VP0 (TripleDisplay).
  *
  * Locking: every function here runs at PASSIVE_LEVEL with the caller
  * holding HwLock (hpd.c), as the HDMI mode sets do.
@@ -25,6 +16,25 @@
 #define PD_VO1_ON               (1u << 14)
 #define CRU_GATE67              0x90Cu
 #define CRU_GATE68              0x910u
+
+#define CRU_RESET61             0xAF4u
+#define CRU_RESET68             0xB10u
+#define CRU_RESET78             0xB38u
+#define CRU_DP0_PIXEL_RESET     (1u << 1)
+#define DP_SOFT_RESET           0x204u
+#define VOP_AXI_LUT_CTRL        0x024u
+#define VOP_PORT_CTRL_IMD       0x028u
+
+/* VP0 experiments, selected independently via the DpFix Device Parameter.
+ * DP_FIX_VP_FIRST is always on since 2756 (the fix); the others stay opt-in. */
+#define DP_FIX_VP_FIRST         0x01u
+#define DP_FIX_IF_FIRST         0x02u
+#define DP_FIX_IF_CFG_DONE      0x04u
+#define DP_FIX_PIXEL_RESET      0x08u
+#define DP_FIX_PORT_REGDONE     0x10u
+#define DP_FIX_LUT_AXI          0x20u
+#define DP_FIX_HDMI_IF          0x40u
+#define DP_FIX_VP_RESET         0x80u
 
 static __inline void Wr(PUCHAR B, ULONG Off, ULONG V)
 {
@@ -462,6 +472,7 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
     ULONG len = 0, ext;
     NTSTATUS st;
     MW_TIMING m[MW_HDMI_MODES];
+    MW_SINK sink;
     ULONG n;
 
     st = EdidBlock(D, 0, e);
@@ -476,19 +487,45 @@ BOOLEAN MwDpReadEdid(MW_ADAPTER *A)
     }
     MwLog(A, L"Dp_EdidSize", len);
     MwLog(A, L"Dp_EdidStatus", (ULONG)st);
-    n = MwDpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4), m, MW_HDMI_MODES);
+    if (MwDpClockIsDivider(D->Vp))
+        n = MwDpModesDiv(len ? e : NULL, len, D->Vp, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4), D->GpllKhz,
+                         D->CpllKhz, D->TolPpm, m, MW_HDMI_MODES);
+    else
+        n = MwDpModes(len ? e : NULL, len, MwDpStartRate(&D->Caps), (mwh_u32)(D->ResBytes / 4), m, MW_HDMI_MODES);
     if (H->Default60)
         MwHdmiDefaultFirst(m, n);
     KeWaitForSingleObject(&H->StateLock, Executive, KernelMode, FALSE, NULL);
     RtlCopyMemory(D->Edid, e, len);
     D->EdidSize = len;
+    /* DpAudio: the CTA-861 extension's basic audio bit, as for HDMI. */
+    MwEdidSink(e, len, &sink);
+    D->BasicAudio = sink.BasicAudio != 0;
     RtlCopyMemory(D->Modes, m, n * sizeof(MW_TIMING));
     D->ModeCount = n;
     KeReleaseMutex(&H->StateLock, FALSE);
     MwLog(A, L"Dp_Modes", n);
+    MwLog(A, L"Dp_BasicAudio", D->BasicAudio);
     if (n != 0)
         MwLog(A, L"Dp_Mode0", (ULONG)m[0].HDisplay << 16 | m[0].VDisplay);
     return len != 0;
+}
+
+/* UsbcDpHotPlug: the firmware's hot-plug state (dp_calc.h MW_DP_FW_STATE)
+ * under the USB-C port's GUID (edk2-rk3576 VitaUsbPort.h). FALSE: no
+ * hot-plug in this firmware or with its option off (the name is not
+ * found), or the firmware was in the middle of a USB-C poll (read again
+ * later). PASSIVE_LEVEL, no lock held. */
+static GUID MwUsbPortGuid = { 0x3cd950e1, 0x0d53, 0x49d8, { 0xab, 0x2c, 0xe8, 0x61, 0x4b, 0x15, 0x79, 0xcf } };
+
+BOOLEAN MwDpFwRead(MW_ADAPTER *A, MW_DP_FW_STATE *S)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"VitaProUsbCDpState");
+    ULONG len = sizeof(*S), attr = 0;
+
+    UNREFERENCED_PARAMETER(A);
+    RtlZeroMemory(S, sizeof(*S));
+    return NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&name, &MwUsbPortGuid, S, &len, &attr)) &&
+           len == sizeof(*S) && S->Version == MW_DP_FW_STATE_VERSION;
 }
 
 /* Is a sink there: DPCD SINK_COUNT answers, and a branch device (an
@@ -505,21 +542,31 @@ BOOLEAN MwDpSinkThere(MW_ADAPTER *A)
     return !(D->Dpcd[5] & 1) || (c & 0xBF) != 0;
 }
 
-/* ---- VP1 ---- */
+/* ---- DP's video port: VP1, VP0 with the panel at home, or VP2 with
+ * TripleDisplay (D->Vp) ---- */
 
-static BOOLEAN Vp1Standby(MW_HDMI *H)
+#define DP_VP_BASE(D)       MW_VP_BASE((D)->Vp)
+#define DP_VP_INT_CLR(D)    MW_VP_INT_CLR((D)->Vp)
+#define DP_VP_INT_RAW(D)    MW_VP_INT_RAW((D)->Vp)
+#define DP_VP_LINE_FLAG(D)  MW_VP_LINE_FLAG((D)->Vp)
+#define DP_CFG_DONE(D)      MwCfgDone((D)->Vp)
+#define DP_ESMART(D)        MwDpEsmartOf((D)->Vp)
+
+static BOOLEAN VpStandby(MW_HDMI *H)
 {
-    Wr(H->Vop, MW_VOP_VP1_INT_CLR, (1u << 6) << 16 | (1u << 6));        /* DSP_HOLD_VALID */
-    Wr(H->Vop, MW_VP1_BASE + 0x00, MW_VP_DSP_STANDBY);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    MW_DP *D = &H->Dp;
+
+    Wr(H->Vop, DP_VP_INT_CLR(D), (1u << 6) << 16 | (1u << 6));          /* DSP_HOLD_VALID */
+    Wr(H->Vop, DP_VP_BASE(D) + 0x00, MW_VP_DSP_STANDBY);
+    Wr(H->Vop, MW_VOP_CFG_DONE, DP_CFG_DONE(D));
     for (ULONG w = 0; w < 500; w++) {
-        if (Rd(H->Vop, MW_VOP_VP1_INT_RAW) & (1u << 6)) {
-            Wr(H->Vop, MW_VOP_VP1_INT_CLR, (1u << 6) << 16 | (1u << 6));
+        if (Rd(H->Vop, DP_VP_INT_RAW(D)) & (1u << 6)) {
+            Wr(H->Vop, DP_VP_INT_CLR(D), (1u << 6) << 16 | (1u << 6));
             return TRUE;
         }
         Us(100);
     }
-    Wr(H->Vop, MW_VOP_VP1_INT_CLR, (1u << 6) << 16 | (1u << 6));
+    Wr(H->Vop, DP_VP_INT_CLR(D), (1u << 6) << 16 | (1u << 6));
     return FALSE;
 }
 
@@ -553,9 +600,83 @@ static NTSTATUS Vp1Clock(MW_ADAPTER *A, const MW_VPLL *V)
     return STATUS_SUCCESS;
 }
 
-/* DP off and VP1 let go of: the stream, the sink to D3 (best effort), the
- * transmitters, DP0 off its port, VP1 to standby, Esmart1 and VP1's layer
- * off. VPLL and the PHY stay as they are. */
+/* VP0's clock for DP: dclk_vp0_src = GPLL or CPLL / Div and DCLK_VP0 on
+ * it, not on the HDMI PHY's pixel clock (dual_calc.h MwDclkWrites for
+ * port 0: gate, CLKSEL_CON147 bit 11 = 0, CLKSEL_CON145, ungate). No PLL
+ * is touched. Android: CLKSEL_CON145 = GPLL / 8 for 1080p60. VP2's
+ * (TripleDisplay) the same way from dclk_vp2_src: CLKSEL_CON147 bit 13 =
+ * 0 and its [10:0], gates GATE_CON61 bit 12 and GATE_CON62 bit 1. Trace:
+ * Dp_Clksel145 or Dp_Clksel147, read back. */
+static NTSTATUS DivClock(MW_ADAPTER *A, const MW_DP_DCLK *C)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    MW_REGW w[MW_DCLK_WRITES];
+    ULONG n = MwDclkWrites(D->Vp, C->Parent, C->Div, w);
+
+    if (n == 0)
+        return STATUS_INVALID_PARAMETER;
+    for (ULONG i = 0; i < n; i++)
+        Wr(H->Cru, w[i].Off, w[i].Val);
+    Us(2000);
+    if (D->Vp == 0)
+        MwLog(A, L"Dp_Clksel145", Rd(H->Cru, MW_CRU_CLKSEL(145)));
+    else
+        MwLog(A, L"Dp_Clksel147", Rd(H->Cru, MW_CRU_CLKSEL(147)));
+    return STATUS_SUCCESS;
+}
+
+/* ---- audio (DpAudio, dp_calc.h) ---- */
+
+/* The controller stops taking and sending audio: the SPDIF input's data
+ * lane, the audio stream and timestamp SDPs and the InfoFrame. Only when
+ * DpAudioSetup turned them on: otherwise nothing is written. */
+static void DpAudioOff(MW_DP *D)
+{
+    if (!D->AudioOn)
+        return;
+    D->AudioOn = FALSE;
+    Wr(D->Ctl, MW_DP_AUD_CONFIG1, MwDpAudConfig(Rd(D->Ctl, MW_DP_AUD_CONFIG1), FALSE));
+    Rmw(D->Ctl, MW_DP_SDP_VERTICAL, MW_DP_SDP_AUD_STREAM | MW_DP_SDP_AUD_TIMESTAMP | MW_DP_SDP_BANK0_EN, 0);
+    Rmw(D->Ctl, MW_DP_SDP_HORIZONTAL, MW_DP_SDP_AUD_STREAM, 0);
+}
+
+/* 2 channels of 24-bit L-PCM from the SPDIF input onto the link, once the
+ * stream runs (the port feeds the controller its pixel clock): dw-dp.c
+ * dw_dp_audio_hw_params, _startup and _infoframe_send. Only with the
+ * firmware's spdif_tx3 clock, which says its DisplayPort audio option is on
+ * and the audio driver has (or will have) the transmitter. Trace: Dp_Audio
+ * (0 DpAudio is 0, 1 no clock from the firmware, 2 the sink declares no
+ * audio, 3 on), Dp_AudCfg (AUD_CONFIG1 read back), Dp_AudSdp (the vertical
+ * SDP control | the horizontal one << 16), Dp_AudInfo (bank 0's header). */
+static void DpAudioSetup(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    int want = MwDpAudWanted(D->AudioSetting, MwDpAudClocked(Rd(H->Cru, MW_CRU_CLKSEL160), Rd(H->Cru, MW_CRU_GATE67)),
+                             D->BasicAudio);
+
+    MwLog(A, L"Dp_Audio", (ULONG)want);
+    if (want != 3)
+        return;
+    Wr(D->Ctl, MW_DP_AUD_CONFIG1, MwDpAudConfig(Rd(D->Ctl, MW_DP_AUD_CONFIG1), TRUE));
+    Us(40);                                     /* "wait for inf switch" */
+    Rmw(D->Ctl, MW_DP_SDP_VERTICAL, 0, MW_DP_SDP_AUD_STREAM | MW_DP_SDP_AUD_TIMESTAMP);
+    Rmw(D->Ctl, MW_DP_SDP_HORIZONTAL, 0, MW_DP_SDP_AUD_STREAM);
+    Wr(D->Ctl, MW_DP_SDP_BANK0, MW_DP_AUDI_HEADER);
+    Wr(D->Ctl, MW_DP_SDP_BANK0 + 4, MW_DP_AUDI_DATA0);
+    for (ULONG i = 2; i < MW_DP_SDP_BANK_WORDS; i++)
+        Wr(D->Ctl, MW_DP_SDP_BANK0 + 4 * i, 0);
+    Rmw(D->Ctl, MW_DP_SDP_VERTICAL, 0, MW_DP_SDP_BANK0_EN);
+    D->AudioOn = TRUE;
+    MwLog(A, L"Dp_AudCfg", Rd(D->Ctl, MW_DP_AUD_CONFIG1));
+    MwLog(A, L"Dp_AudSdp", (Rd(D->Ctl, MW_DP_SDP_VERTICAL) & 0xFFFF) | Rd(D->Ctl, MW_DP_SDP_HORIZONTAL) << 16);
+    MwLog(A, L"Dp_AudInfo", Rd(D->Ctl, MW_DP_SDP_BANK0));
+}
+
+/* DP off and its port let go of: the stream, the sink to D3 (best effort),
+ * the transmitters, DP0 off its port, the port to standby, its window and
+ * layer off. The clocks and the PHY stay as they are. */
 void MwDpPark(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -565,86 +686,315 @@ void MwDpPark(MW_ADAPTER *A)
 
     if (!D->Present || !Powered(A) || !MwHdmiPowered(A))
         return;
+    DpAudioOff(D);
     Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
+    if (D->TestHdmiRoute) {
+        Wr(H->Vop, MW_VOP_HDMI0_IF_CTRL, MW_IF_CFG_DONE_IMD);
+        D->TestHdmiRoute = FALSE;
+    }
     (void)DpcdW1(D, MW_DPCD_SET_POWER, 2);
     Rmw(D->Ctl, MW_DP_PHYIF_CTRL, 0xFu << 8, 0);
-    MwLog(A, L"Dp_ParkHold", Vp1Standby(H));
-    en = MwEsmartEnable(MW_DP_ESMART, FALSE);
+    MwLog(A, L"Dp_ParkHold", VpStandby(H));
+    en = MwEsmartEnable(DP_ESMART(D), FALSE);
     Wr(H->Vop, en.Off, en.Val);
-    n = MwOvlWrites(1, 0xF, w);
-    for (ULONG i = 0; i < n; i++)
-        Wr(H->Vop, w[i].Off, w[i].Val);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    if (D->Vp != 0) {
+        /* VP0 keeps its overlay as MwHdmiVp0Statics wrote it: the next mode
+         * set enables the window again and that is all it needs. */
+        n = MwOvlWrites(D->Vp, 0xF, w);
+        for (ULONG i = 0; i < n; i++)
+            Wr(H->Vop, w[i].Off, w[i].Val);
+    }
+    Wr(H->Vop, MW_VOP_CFG_DONE, DP_CFG_DONE(D));
     D->Live = FALSE;
     D->Rate = 0;
     RtlZeroMemory(&D->Wire, sizeof(D->Wire));
 }
 
-/* DP at T, VP1 scanning out FbAddr (Pitch bytes a line) through Esmart1.
- * Trace: Dp_Step (1 VP1 standby, 2 clock, 3 window, 4 timing, 5 link, 6
- * video, 7 released), Dp_Div, Dp_Vpll, Dp_Video5, Dp_Status. */
+/* Trace the programmed stream registers. Take the readbacks at the
+ * corresponding MMIO access, then flush them to the registry in one pass. */
+static const ULONG DpStreamRegs[] = {
+    MW_DP_VSAMPLE_CTRL, MW_DP_VINPUT_POL, MW_DP_VIDEO_CONFIG1,
+    MW_DP_VIDEO_CONFIG2, MW_DP_VIDEO_CONFIG3, MW_DP_VIDEO_CONFIG4,
+    MW_DP_VIDEO_CONFIG5, MW_DP_VIDEO_MSA1, MW_DP_VIDEO_MSA2,
+    MW_DP_VIDEO_MSA3, MW_DP_HBLANK_INTERVAL
+};
+
+typedef enum _DP_TRACE_PHASE {
+    DpTraceTrain, DpTraceCfg, DpTraceIf, DpTraceFinal, DpTracePhaseCount
+} DP_TRACE_PHASE;
+
+typedef struct _DP_MODE_TRACE {
+    ULONG Write[ARRAYSIZE(DpStreamRegs)];
+    ULONG Read[ARRAYSIZE(DpStreamRegs)];
+    ULONG Snap[DpTracePhaseCount][ARRAYSIZE(DpStreamRegs)];
+    ULONG PhaseMask;
+    ULONG Fix;
+    ULONG Size;
+    ULONG GateBefore;
+    ULONG VpResetBefore;
+    ULONG PixelResetBefore;
+    ULONG DspAtWrite;
+    ULONG IfAtWrite;
+    ULONG DisableWrite;
+    ULONG DisableRead;
+    ULONG EnableWrite;
+    ULONG EnableRead;
+} DP_MODE_TRACE;
+
+static void TraceStream(MW_DP *D, DP_MODE_TRACE *Trace, DP_TRACE_PHASE Phase)
+{
+    if (Trace == NULL)
+        return;
+
+    for (ULONG i = 0; i < ARRAYSIZE(DpStreamRegs); i++)
+        Trace->Snap[Phase][i] = Rd(D->Ctl, DpStreamRegs[i]);
+    Trace->PhaseMask |= 1u << Phase;
+}
+
+static void StreamEnable(MW_DP *D, DP_MODE_TRACE *Trace, BOOLEAN Enable)
+{
+    ULONG val = (Rd(D->Ctl, MW_DP_VSAMPLE_CTRL) & ~MW_DP_VIDEO_STREAM_EN) |
+                (Enable ? MW_DP_VIDEO_STREAM_EN : 0);
+
+    Wr(D->Ctl, MW_DP_VSAMPLE_CTRL, val);
+    if (Trace != NULL) {
+        ULONG read = Rd(D->Ctl, MW_DP_VSAMPLE_CTRL);
+        if (Enable) {
+            Trace->EnableWrite = val;
+            Trace->EnableRead = read;
+        } else {
+            Trace->DisableWrite = val;
+            Trace->DisableRead = read;
+        }
+    }
+}
+
+static void ProgramStream(MW_HDMI *H, const MW_DP_VIDEO *V, DP_MODE_TRACE *Trace)
+{
+    MW_DP *D = &H->Dp;
+    ULONG vals[] = {
+        (Rd(D->Ctl, MW_DP_VSAMPLE_CTRL) & ~((3u << 21) | (0x1Fu << 16))) | V->Vsample,
+        V->Pol, V->Cfg1, V->Cfg2, V->Cfg3, V->Cfg4, V->Cfg5,
+        V->Msa1, V->Msa2, V->Msa3, V->Hblank
+    };
+    C_ASSERT(ARRAYSIZE(vals) == ARRAYSIZE(DpStreamRegs));
+
+    if (Trace != NULL) {
+        Trace->DspAtWrite = Rd(H->Vop, DP_VP_BASE(D));
+        Trace->IfAtWrite = Rd(H->Vop, MW_VOP_DP0_IF_CTRL);
+    }
+    for (ULONG i = 0; i < ARRAYSIZE(DpStreamRegs); i++) {
+        Wr(D->Ctl, DpStreamRegs[i], vals[i]);
+        if (Trace != NULL) {
+            Trace->Read[i] = Rd(D->Ctl, DpStreamRegs[i]);
+            Trace->Write[i] = vals[i];
+        }
+    }
+}
+
+static void LogModeTrace(MW_ADAPTER *A, const DP_MODE_TRACE *Trace, NTSTATUS Status)
+{
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+    static const WCHAR phases[] = L"TCIF";
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    /* Offsets are in the 0x300 bank. Change the stage and low two hex digits. */
+    WCHAR name[] = L"Dp_TrW300";
+
+    if (Trace == NULL)
+        return;
+
+    MwLog(A, L"Dp_TrMode", D->ModeSets);
+    MwLog(A, L"Dp_TrStatus", (ULONG)Status);
+    MwLog(A, L"Dp_TrFix", Trace->Fix);
+    MwLog(A, L"Dp_TrVp", D->Vp);
+    MwLog(A, L"Dp_TrSize", Trace->Size);
+    MwLog(A, L"Dp_TrPhases", Trace->PhaseMask);
+    MwLog(A, L"Dp_MaxLinkRate", D->Dpcd[1]);
+    MwLog(A, L"Dp_MaxLaneCount", D->Caps.MaxLanes);
+    MwLog(A, L"Dp_TrOffW", Trace->DisableWrite);
+    MwLog(A, L"Dp_TrOffR", Trace->DisableRead);
+    MwLog(A, L"Dp_TrGate61Before", Trace->GateBefore);
+    MwLog(A, L"Dp_TrGate61", Rd(H->Cru, MW_CRU_GATE(61)));
+    MwLog(A, L"Dp_TrGate67", Rd(H->Cru, CRU_GATE67));
+    MwLog(A, L"Dp_TrGate68", Rd(H->Cru, CRU_GATE68));
+    MwLog(A, L"Dp_TrReset61Before", Trace->VpResetBefore);
+    MwLog(A, L"Dp_TrReset61", Rd(H->Cru, CRU_RESET61));
+    MwLog(A, L"Dp_TrReset68", Rd(H->Cru, CRU_RESET68));
+    MwLog(A, L"Dp_TrReset78Before", Trace->PixelResetBefore);
+    MwLog(A, L"Dp_TrReset78", Rd(H->Cru, CRU_RESET78));
+    MwLog(A, L"Dp_TrSoftReset", Rd(D->Ctl, DP_SOFT_RESET));
+    MwLog(A, L"Dp_TrAutoGate", Rd(H->Vop, 0x008));
+    MwLog(A, L"Dp_TrSys24", Rd(H->Vop, VOP_AXI_LUT_CTRL));
+    MwLog(A, L"Dp_TrSys28", Rd(H->Vop, VOP_PORT_CTRL_IMD));
+    MwLog(A, L"Dp_TrHdmiIf", Rd(H->Vop, MW_VOP_HDMI0_IF_CTRL));
+    MwLog(A, L"Dp_TrDpIf", Rd(H->Vop, MW_VOP_DP0_IF_CTRL));
+    MwLog(A, L"Dp_TrCfgDone", Rd(H->Vop, MW_VOP_CFG_DONE));
+    MwLog(A, L"Dp_TrVpDsp", Rd(H->Vop, DP_VP_BASE(D)));
+    MwLog(A, L"Dp_TrVpClk", Rd(H->Vop, DP_VP_BASE(D) + 0x0C));
+    MwLog(A, L"Dp_TrVpInt", Rd(H->Vop, DP_VP_INT_RAW(D)));
+
+    if (NT_SUCCESS(Status)) {
+        MwLog(A, L"Dp_TrDspAtWrite", Trace->DspAtWrite);
+        MwLog(A, L"Dp_TrIfAtWrite", Trace->IfAtWrite);
+        MwLog(A, L"Dp_TrOnW", Trace->EnableWrite);
+        MwLog(A, L"Dp_TrOnR", Trace->EnableRead);
+    }
+    for (ULONG i = 0; i < ARRAYSIZE(DpStreamRegs); i++) {
+        name[7] = hex[(DpStreamRegs[i] >> 4) & 0xF];
+        name[8] = hex[DpStreamRegs[i] & 0xF];
+        if (NT_SUCCESS(Status)) {
+            name[5] = L'W';
+            MwLog(A, name, Trace->Write[i]);
+            name[5] = L'R';
+            MwLog(A, name, Trace->Read[i]);
+        }
+        for (ULONG phase = 0; phase < DpTracePhaseCount; phase++) {
+            if (Trace->PhaseMask & (1u << phase)) {
+                name[5] = phases[phase];
+                MwLog(A, name, Trace->Snap[phase][i]);
+            }
+        }
+    }
+    MwLog(A, L"Dp_TrDone", D->ModeSets);
+}
+
+/* DP at T, its port scanning out FbAddr (Pitch bytes a line): VP1 through
+ * Esmart1 on VPLL, VP0 through Esmart0 or VP2 through Esmart2 on a GPLL
+ * or CPLL divider (D->Vp). Trace: Dp_Step (1 standby, 2 clock, 3 window, 4 timing, 5
+ * link, 6 video, 7 released), Dp_Vpll or Dp_Dclk (parent << 28 | divider
+ * << 20 | kHz), Dp_DclkPpm, Dp_Video5, Dp_Status. */
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
     MW_DP *D = &H->Dp;
     MW_VP_REGS r;
     MW_VPLL v;
+    MW_DP_DCLK c;
     MW_DP_VIDEO vid;
+    MW_TIMING sent = *T;
     MW_REGW w[MW_ESMART_WRITES > MW_OVL_WRITES ? MW_ESMART_WRITES : MW_OVL_WRITES], en;
-    ULONG n;
+    DP_MODE_TRACE trace, *tr = NULL;
+    ULONG n, fix;
+    BOOLEAN div = MwDpClockIsDivider(D->Vp) != 0;
     NTSTATUS st;
 
+    RtlZeroMemory(&v, sizeof(v));
+    RtlZeroMemory(&c, sizeof(c));
     if (!D->Present || !Powered(A) || !MwHdmiPowered(A)) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
     }
-    if (!MwVpllFor(T->Clock, &v)) {
+    /* UsbcDpHotPlug: HPD low means the firmware dropped the screen and may
+     * soon reset the PHY for the next one: no training on it now. */
+    if (D->HotPlug && !(Rd(D->Grf, MW_VO1_GRF_SOC_CON0) & MW_VO1_HPD_CFG)) {
+        MwLog(A, L"Dp_Status", (ULONG)STATUS_DEVICE_NOT_CONNECTED);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    if (div ? !MwDpDclkFor(T->Clock, D->GpllKhz, D->CpllKhz, D->TolPpm, &c) : !MwVpllFor(T->Clock, &v)) {
         MwLog(A, L"Dp_Status", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
     D->ModeSets++;
-    MwVpRegsPort(T, FALSE, 1, &r);
-    MwLog(A, L"Dp_Vpll", v.M | v.P << 10 | v.S << 16 | v.Div << 20);
+    /* The stream registers only take writes once the port runs and feeds
+     * the controller its pixel clock (they read 0 while it is in standby):
+     * program them after the port leaves standby, as Linux does. Confirmed
+     * on the Vita with 2755's DpFix=1, 2026-12-05. */
+    fix = (D->Vp == 0 ? MwSetting(A, L"DpFix", 0) : 0) | DP_FIX_VP_FIRST;
+    if (MwSetting(A, L"DpTrace", 0) != 0) {
+        MwSetSetting(A, L"DpTrace", 0);
+        RtlZeroMemory(&trace, sizeof(trace));
+        tr = &trace;
+        tr->Fix = fix;
+        tr->Size = (ULONG)T->HDisplay << 16 | T->VDisplay;
+        tr->GateBefore = Rd(H->Cru, MW_CRU_GATE(61));
+        tr->VpResetBefore = Rd(H->Cru, CRU_RESET61);
+        tr->PixelResetBefore = Rd(H->Cru, CRU_RESET78);
+    }
+    if (fix & DP_FIX_PIXEL_RESET)
+        Wr(H->Cru, CRU_RESET78, CRU_DP0_PIXEL_RESET << 16);
+    if (fix & DP_FIX_VP_RESET)
+        Wr(H->Cru, CRU_RESET61, 1u << (16 + 13));  /* SRST_D_VP0 */
 
-    /* The old stream off, the port off DP0, VP1 to standby. */
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, MW_DP_VIDEO_STREAM_EN, 0);
-    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MW_IF_CFG_DONE_IMD);
+    MwDpVpRegs(T, D->Vp, &r);
+    if (div) {
+        /* The stream's TU and blanking arithmetic uses the clock that is
+         * really sent. */
+        sent.Clock = c.Khz;
+        D->ClkParent = c.Parent;
+        D->ClkDiv = c.Div;
+        D->ClkKhz = c.Khz;
+        MwLog(A, L"Dp_Dclk", c.Parent << 28 | c.Div << 20 | (c.Khz & 0xFFFFF));
+        MwLog(A, L"Dp_DclkPpm", c.Ppm);
+    } else {
+        MwLog(A, L"Dp_Vpll", v.M | v.P << 10 | v.S << 16 | v.Div << 20);
+    }
+
+    /* The old stream off (its audio first), the port off DP0, the port to
+     * standby. */
+    DpAudioOff(D);
+    StreamEnable(D, tr, FALSE);
+    Wr(H->Vop, MW_VOP_DP0_IF_CTRL, (fix & DP_FIX_IF_CFG_DONE) ? 0 : MW_IF_CFG_DONE_IMD);
     MwLog(A, L"Dp_Step", 1);
-    MwLog(A, L"Dp_Hold", Vp1Standby(H));
+    MwLog(A, L"Dp_Hold", VpStandby(H));
 
     MwLog(A, L"Dp_Step", 2);
-    st = Vp1Clock(A, &v);
+    st = div ? DivClock(A, &c) : Vp1Clock(A, &v);
     if (!NT_SUCCESS(st))
         goto fail;
 
     MwLog(A, L"Dp_Step", 3);
-    n = MwOvlWrites(1, MwEsmartLayerId(MW_DP_ESMART, 1), w);
+    if (D->Vp == 0) {
+        /* VP0's overlay, urgency and Esmart0's fixed registers, once, as
+         * the firmware writes them for HDMI on VP0 (hdmi.c); HDMI0 off
+         * the port in case an HDMI mode set had it. */
+        MwHdmiVp0Statics(A);
+        D->TestHdmiRoute = (fix & DP_FIX_HDMI_IF) != 0;
+        Wr(H->Vop, MW_VOP_HDMI0_IF_CTRL, D->TestHdmiRoute ? 0x80000033u : MW_IF_CFG_DONE_IMD);
+        if (fix & DP_FIX_PORT_REGDONE)
+            Wr(H->Vop, VOP_PORT_CTRL_IMD, 1u << 16);  /* reg_done_frm for VP0 */
+        if (fix & DP_FIX_LUT_AXI)
+            Rmw(H->Vop, VOP_AXI_LUT_CTRL, 1u << 9, 0);
+    } else {
+        /* VP2 through Esmart2: the Esmart line buffer mode that has all
+         * four windows, as Android runs this handheld (dp_calc.h), once,
+         * before the window is first enabled. Trace: Dp_LbMode (the value
+         * written). */
+        if (D->Vp == MW_DP_TRI_VP && !D->LbDone) {
+            Wr(H->Vop, MW_VOP_SYS_PD_CTRL, MW_ESMART_LB_MODE(MW_ESMART_LB_4K4K2K2K));
+            D->LbDone = TRUE;
+            MwLog(A, L"Dp_LbMode", MW_ESMART_LB_MODE(MW_ESMART_LB_4K4K2K2K));
+        }
+        n = MwOvlWrites(D->Vp, MwEsmartLayerId(DP_ESMART(D), D->Vp), w);
+        for (ULONG i = 0; i < n; i++)
+            Wr(H->Vop, w[i].Off, w[i].Val);
+    }
+    n = MwEsmartWrites(DP_ESMART(D), D->Vp, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
     for (ULONG i = 0; i < n; i++)
         Wr(H->Vop, w[i].Off, w[i].Val);
-    n = MwEsmartWrites(MW_DP_ESMART, 1, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
-    for (ULONG i = 0; i < n; i++)
-        Wr(H->Vop, w[i].Off, w[i].Val);
-    en = MwEsmartEnable(MW_DP_ESMART, TRUE);
+    en = MwEsmartEnable(DP_ESMART(D), TRUE);
     Wr(H->Vop, en.Off, en.Val);
 
-    /* VP1's timing with STANDBY set, VP_DSP_CTRL written whole once
-     * (memory: project_rk3576_vop2_single_write); DP0 on VP1 without EN. */
+    /* The port's timing with STANDBY set, VP_DSP_CTRL written whole once
+     * (memory: project_rk3576_vop2_single_write); DP0 on it without EN. */
     MwLog(A, L"Dp_Step", 4);
-    Wr(H->Vop, MW_VP1_BASE + 0x0C, r.ClkCtrl);
-    Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl | MW_VP_DSP_STANDBY);
-    Wr(H->Vop, MW_VP1_BASE + 0x48, r.HTotalHsEnd);
-    Wr(H->Vop, MW_VP1_BASE + 0x4C, r.HActStEnd);
-    Wr(H->Vop, MW_VP1_BASE + 0x54, r.VActStEnd);
-    Wr(H->Vop, MW_VP1_BASE + 0x50, r.VTotalVsEnd);
-    Wr(H->Vop, MW_VP1_BASE + 0x34, r.PostHAct);
-    Wr(H->Vop, MW_VP1_BASE + 0x38, r.PostVAct);
-    Wr(H->Vop, MW_VP1_BASE + 0x3C, r.PostSclFactor);
-    Wr(H->Vop, MW_VP1_BASE + 0x40, r.PostSclCtrl);
-    Wr(H->Vop, MW_VP1_BASE + 0x30, r.PreScan);
-    Wr(H->Vop, MW_VOP_LINE_FLAG1, r.LineFlag);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x0C, r.ClkCtrl);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x00, r.DspCtrl | MW_VP_DSP_STANDBY);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x48, r.HTotalHsEnd);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x4C, r.HActStEnd);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x54, r.VActStEnd);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x50, r.VTotalVsEnd);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x34, r.PostHAct);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x38, r.PostVAct);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x3C, r.PostSclFactor);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x40, r.PostSclCtrl);
+    Wr(H->Vop, DP_VP_BASE(D) + 0x30, r.PreScan);
+    Wr(H->Vop, DP_VP_LINE_FLAG(D), r.LineFlag);
+    if (fix & DP_FIX_IF_CFG_DONE)
+        r.IfCtrl &= ~MW_IF_CFG_DONE_IMD;
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, MwDp0IfStaged(r.IfCtrl));
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    Wr(H->Vop, MW_VOP_CFG_DONE, DP_CFG_DONE(D));
 
     /* The link: the sink to D0 (drm_dp_link_power_up waits 1 ms), trained. */
     MwLog(A, L"Dp_Step", 5);
@@ -652,38 +1002,42 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
         (void)DpcdW1(D, MW_DPCD_SET_POWER, 1);
         Ms(1);
     }
-    st = Train(A, D, T);
+    st = Train(A, D, &sent);
+    TraceStream(D, tr, DpTraceTrain);
     if (!NT_SUCCESS(st))
         goto fail;
 
-    /* The stream: timing, MSA, TU, then VP1 out of standby, DP0 enabled on
-     * it and the stream on (vendor order: the encoder up, then the
-     * interface's EN). */
     MwLog(A, L"Dp_Step", 6);
-    MwDpVideo(T, D->Rate, MW_DP_LANES, &vid);
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, (3u << 21) | (0x1Fu << 16), vid.Vsample);
-    Wr(D->Ctl, MW_DP_VINPUT_POL, vid.Pol);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG1, vid.Cfg1);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG2, vid.Cfg2);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG3, vid.Cfg3);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG4, vid.Cfg4);
-    Wr(D->Ctl, MW_DP_VIDEO_CONFIG5, vid.Cfg5);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA1, vid.Msa1);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA2, vid.Msa2);
-    Wr(D->Ctl, MW_DP_VIDEO_MSA3, vid.Msa3);
-    Wr(D->Ctl, MW_DP_HBLANK_INTERVAL, vid.Hblank);
+    MwDpVideo(&sent, D->Rate, MW_DP_LANES, &vid);
+    if (!(fix & (DP_FIX_VP_FIRST | DP_FIX_IF_FIRST)))
+        ProgramStream(H, &vid, tr);
     MwLog(A, L"Dp_Video5", vid.Cfg5);
 
     MwLog(A, L"Dp_Step", 7);
-    Wr(H->Vop, MW_VP1_BASE + 0x00, r.DspCtrl);
-    Wr(H->Vop, MW_VOP_CFG_DONE, MwCfgDone(1));
+    if (D->Vp == 0)
+        Wr(H->Vop, DP_VP_INT_CLR(D), (1u << 4) << 16 | (1u << 4));      /* POST_BUF_EMPTY, as hdmi.c VpProgram */
+    Wr(H->Vop, DP_VP_BASE(D) + 0x00, r.DspCtrl);
+    Wr(H->Vop, MW_VOP_CFG_DONE, DP_CFG_DONE(D));
+    TraceStream(D, tr, DpTraceCfg);
+    if ((fix & DP_FIX_VP_FIRST) && !(fix & DP_FIX_IF_FIRST))
+        ProgramStream(H, &vid, tr);
+
     Wr(H->Vop, MW_VOP_DP0_IF_CTRL, r.IfCtrl);
+    if (fix & DP_FIX_IF_CFG_DONE)
+        Wr(H->Vop, MW_VOP_CFG_DONE, DP_CFG_DONE(D));
+    TraceStream(D, tr, DpTraceIf);
     MwLog(A, L"Dp_IfCtrl", r.IfCtrl);
+    if (fix & DP_FIX_IF_FIRST)
+        ProgramStream(H, &vid, tr);
     Wr(D->Ctl, MW_DP_GEN_INT, MW_DP_GEN_INT_VFIFO_OVF);
-    Rmw(D->Ctl, MW_DP_VSAMPLE_CTRL, 0, MW_DP_VIDEO_STREAM_EN);
+    StreamEnable(D, tr, TRUE);
     Ms(40);
     /* A video FIFO overflow says the TU or the pixel clock is wrong. */
     MwLog(A, L"Dp_GenInt", Rd(D->Ctl, MW_DP_GEN_INT));
+    TraceStream(D, tr, DpTraceFinal);
+    LogModeTrace(A, tr, STATUS_SUCCESS);
+    MwDpRegDump(A);
+    DpAudioSetup(A);
     D->Live = TRUE;
     D->Wire = *T;
     MwLog(A, L"Dp_Status", 0);
@@ -691,6 +1045,7 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
 
 fail:
     D->ModeSetFails++;
+    LogModeTrace(A, tr, st);
     MwLog(A, L"Dp_Status", (ULONG)st);
     MwDpPark(A);
     return st;

@@ -11,7 +11,7 @@ The UMD is Mesa's d3d10umd frontend with Panfrost and the patches in
 | D3D10.0 DDI | 10_0 | every process with `UmdDdi` 100 |
 | D3D10.1 DDI | 10_1 | every process with `UmdDdi` 101 (the default) |
 | D3D11.1 DDI with the video DDI | 10_1 | only the processes `UmdVideo` names ([VIDEO-DECODE.md](VIDEO-DECODE.md)) |
-| D3D11.1 DDI | 11_0, shader model 5 without hull, domain or compute shaders | only Chromium's GPU process (`--type=gpu-process`) with `UmdReportFL11` 1 ([CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md)) |
+| D3D11.1 DDI | 11_0, shader model 5 with hull, domain and compute shaders (no doubles, no dynamic linkage) | every process but dwm.exe, logonui.exe and consent.exe with `UmdReportFL11` 1, since 2859 ([SETTINGS.md](SETTINGS.md)) |
 
 The D3D11 runtime drives the D3D10.x DDIs down-level. `ID3D11Device1`
 is always there (the runtime offers it over any DDI); d3dprobe's "D3D11.1
@@ -63,11 +63,11 @@ started afterwards without a reboot or reinstall.
 | `Dxgi12` | `UmdDxgi12` | DXGI 1.2 DDI; not read by the UMD |
 | `Video` | `UmdVideo` and, when it is not 0, `UmdVideoCodecs` (bits 8 to 15), `UmdAv1Synth` (bit 16), `UmdVp9Mpp` (bits 18 to 19), `UmdVideoZeroCopy` 0 (bit 20) | the video DDI ([VIDEO-DECODE.md](VIDEO-DECODE.md)) |
 | `DecodeNode` | | `MW_UMD_NO_NODE` (0xFFFFFFFF): no decode engine node |
-| `VirtualMode` | | 0: physical addressing. 1 would select D3DWDDM2_0 |
+| `VirtualMode` | | 0: physical addressing. `MW_VIRTUAL_ADDRESSING` would select D3DWDDM2_0 (`MW_VIRTUAL_TIMESTAMP`: timestamp jobs allowed) |
 | `KmdBuild` | | the CI run that built the KMD |
 | `Msaa` | `UmdMsaa` | who gets multisample answers ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)) |
 | `Redirect` | `UmdRedirect` | who gets DXGI redirection: 1 none, 2 browsers, 3 all; default 3 at WDDM 2.x and 2 at 1.3; 0 from an older KMD ([EDGE-PRESENT.md](EDGE-PRESENT.md)) |
-| `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for Chromium's GPU process |
+| `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for every process but the desktop's |
 | `Reserved[4]` | | zero |
 
 A KMD that does not answer the query means `UmdDdi` 100, so a new UMD on

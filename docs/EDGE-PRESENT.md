@@ -30,8 +30,8 @@ Who gets S_OK, first match wins:
 
 1. `C:\mali\noredirect` exists: no process.
 2. `C:\mali\redirect` exists: every process.
-3. `UmdRedirect`: 1 no process, 2 the browsers (msedge.exe, chrome.exe,
-   msedgewebview2.exe, d3dprobe.exe, matched by process name), 3 every
+3. `UmdRedirect`: 1 no process, 2 the browsers and VLC (msedge.exe, chrome.exe,
+   msedgewebview2.exe, d3dprobe.exe, vlc.exe, matched by process name), 3 every
    process. Absent: 3 at WDDM 2.x, 2 at 1.3. A KMD that predates the
    field answers 0, and the UMD then gives it to the browsers.
 

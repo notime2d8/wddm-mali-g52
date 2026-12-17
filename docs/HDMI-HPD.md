@@ -29,6 +29,73 @@ HDMI moves the desktop there, unplugging lights the panel again after
 about a second. With one VidPN source and both displays reported, the HDMI
 desktop stays black, so leave it on unless `HdmiExtend` is set.
 
+## HDMI next to USB-C DisplayPort
+
+Since 7.11.47.2795. Not run on hardware. Code: `hpd.c` (`HdxUpdate`, the
+HPD thread, `DpPoll`, `DpDualCommit`), the decisions in `vp0share_calc.h`
+(`tests/vp0share-host`).
+
+With `UsbcDp` on (the default) a panel boot of the RG Vita Pro reports
+the panel and DisplayPort as two displays (`Dp_Panel` 1), even with
+nothing on USB-C when the firmware follows the USB-C plug
+(`UsbcDpHotPlug`). Before 2795 HDMI was then no child at all and its HPD
+was not polled: a TV plugged in after start was ignored until the next
+boot. With `UsbcDpHdmi` 1 (the default) and the panel at home on VP1 or
+VP2 (`Panel_Home` 1 or 2):
+
+- Three children from the start: the panel 0, DisplayPort 1 (as before),
+  HDMI 2. Two VidPN sources, as before. HDMI's HPD is polled and
+  debounced as on any other boot.
+- HDMI and DisplayPort both need VP0 and Esmart0 (VP1 is the panel's,
+  VP2 takes at most 1920x1080 at 150 MHz), so they take turns. Whichever
+  is there gets VP0; when both are, the one that had it keeps it (the
+  first plugged). The other is reported disconnected while it waits
+  (`Hdx_Held`) and connected the moment the first is unplugged.
+  `UsbcDpHdmi` 2 makes HDMI take VP0 from DisplayPort when plugged, 3 the
+  reverse.
+- Windows is never told of both at once: the one that goes is reported
+  first, then the one that comes. A VidPN with both is refused
+  (`Dual_IsSup` topology reason 6), and so is a commit.
+- The hand-over happens in the commit that gives the new owner a path:
+  for HDMI, DisplayPort's stream, DP0, VP0 and Esmart0 are parked first
+  and the HDMI mode set writes VP0's overlay and Esmart0 again
+  (`Vp0_Statics`); for DisplayPort, HDMI's timing is forgotten and the
+  DisplayPort mode set takes VP0 (HDMI0 off it, the GPLL or CPLL divider
+  back on DCLK_VP0). `Hdx_Handover` 1 or 2.
+- HDMI and the panel are then an extended desktop with two pictures, as
+  DisplayPort and the panel already were: HDMI on VP0 through Esmart0, the
+  panel untouched on VP1. HDMI gets its EDID's modes (level 3) and audio.
+  With HDMI unplugged and nothing else on VP0, VP0 keeps driving the
+  HDMI output on a black framebuffer, as with the panel at home before.
+
+What happens in each order (with the default 1):
+
+| Plugged | Windows sees | VP0 |
+|---|---|---|
+| HDMI after start | panel + HDMI | HDMI |
+| DisplayPort after start | panel + DisplayPort, as before | DisplayPort |
+| HDMI, then DisplayPort | panel + HDMI; DisplayPort waits | HDMI |
+| then HDMI out | panel + DisplayPort (about 1 s for the HDMI debounce, then DisplayPort's mode set) | DisplayPort |
+| DisplayPort, then HDMI | panel + DisplayPort; HDMI waits | DisplayPort |
+| then DisplayPort out | panel + HDMI (about 2 s, two AUX readings) | HDMI |
+| HDMI out and back in | panel alone, then panel + HDMI with a full mode set | HDMI |
+| both at power-on | the firmware lights HDMI: an HDMI boot, not this mode | |
+
+Not offered (`Hdx_Why`): 1 `UsbcDpHdmi` 0; 2 not the panel-and-DisplayPort
+arrangement (`Dp_Panel` 0: an HDMI boot, `HdmiExtend` 1, `TripleDisplay`,
+`UsbcDp` 0, or no DisplayPort from the firmware at all; HDMI is then what
+it always was on that boot); 3 the panel on VP0 (a firmware before
+`PanelVp1`). Three pictures at once (panel, HDMI and DisplayPort) remain
+`TripleDisplay`'s, decided at start with HDMI plugged.
+
+Trace: `Hdx_Setting`; `Hdx_Why`, `Hdx_On` at start; `Hdx_Owner` (0 none,
+1 HDMI, 2 DisplayPort), `Hdx_Held` (bit 0 HDMI waits, bit 1 DisplayPort
+waits), `Hdx_Changes`; `Hdx_DpThere` (DisplayPort seen or gone, reported
+or not); `Hdx_Handover` (1 DisplayPort parked for HDMI, 2 HDMI let go for
+DisplayPort, 4 a commit with both refused), `Hdx_Handovers`. With it on,
+`Hpd_Children` is 3, `Hpd_State` is HDMI's HPD, `Hpd_Indicate` and
+`Dp_Indicate` each child's last indication.
+
 ## How it works
 
 HPD. The connected bit is `IOC_HDMI_HPD_STATUS` bit 3 (LEVEL_INT), the bit
@@ -65,7 +132,8 @@ firmware's framebuffer, standby released, backlight on. The DSI host and
 the panel are never touched.
 
 The driver runs 8 bpc (RGB888 from an ARGB8888 Esmart0 window, TMDS clock =
-pixel clock), as the firmware does. Linux runs 10 bpc; if 10 bpc is added,
+pixel clock), as the firmware does, or YCbCr 4:2:0 for the modes a sink
+takes only so (`HdmiYuv420`, [DISPLAY-MODES.md](DISPLAY-MODES.md)). Linux runs 10 bpc; if 10 bpc is added,
 the 340 MHz cap applies to clock x 1.25, which drops 2560x1440@75.
 
 At level 3 a primary describes the committed target's exact refresh rate
@@ -102,13 +170,18 @@ Clear the trace between runs with the second line.
 | `Hpd_IsSup`, `Hpd_IsSupSize` | Last changed IsSupportedVidPn answer: target \| reason << 8 \| supported << 16 \| paths << 24. Reasons: 1 more than one path or not source 0, 2 no modes, 3 pinned source size not one of the target's (`Hpd_IsSupSize`), 4 pinned target mode not ours, 5 sizes differ. |
 | `Hpd_Enum` | Last changed cofunctional enumeration: target \| source pinned << 8 \| target pinned << 9 \| ours << 10 \| modes << 16 \| pinned source width / 8 << 20. |
 | `Hpd_Refresh`, `Hpd_Default60`, `Hpd_RestoreOk` | Committed refresh in 1/100 Hz; the 60 Hz default; a restore after a failed mode set. |
-| `Edid_Status`, `Edid_Bytes`, `Edid_Id`, `Edid_Modes`, `Edid_Mode0`, `Edid_M<i>`, `Edid_R<i>`, `Edid_C<i>` | DDC read status (NTSTATUS), length, manufacturer and product, mode count, each mode's size, refresh (1/100 Hz) and clock (kHz), up to 24. |
+| `Edid_Status`, `Edid_Bytes`, `Edid_Id`, `Edid_Modes`, `Edid_Mode0`, `Edid_M<i>`, `Edid_R<i>`, `Edid_C<i>` | DDC read status (NTSTATUS), length, manufacturer and product, mode count, each mode's size, refresh (1/100 Hz) and clock (kHz; bit 31 set for a YCbCr 4:2:0 mode: 4K60 4:2:0 is 0x80091050), up to 24. |
+| `Edid_Sink`, `Edid_HfMax`, `Edid_MaxTmds`, `Edid_Y420`, `Edid_Raw` | Sink bits (1 HDMI VSDB, 2 SCDC_Present, 4 basic audio, 8 RGB range selectable); the HF-VSDB's Max_TMDS_Character_Rate in kHz (0 none; 340000 or less: no 594 MHz 4K60 RGB); the TMDS cap the mode list used (kHz); 4:2:0-only VICs in bits 7:0 and the 4:2:0 Capability Map in bits 9:8 (1 some SVDs, 2 all); the whole EDID (REG_BINARY). |
+| `Hpd_WinEdidSet`, `Hpd_WinEdid`, `Edid_RawWin` | `HdmiWinEdid`; what the EDID Windows reads has changed from the one read (`MwEdidForWindows`): 1 range limits pixel clock, 2 range limits rates, 4 the 4:2:0 Video Data Block made ordinary, 8 the first detailed timing (a 4:2:0-only preferred timing replaced by RGB); 0 unchanged. That EDID (REG_BINARY) when it differs. |
+| `Hpd_MonitorModes`, `Hpd_MonPre`, `Hpd_MonAdd`, `Hpd_MonDup`, `Hpd_MonFail`, `Hpd_MonFailSt` | RecommendMonitorModes: target << 16 \| list size; the monitor modes Windows had made from the EDID before ours (count \| highest pixel rate in MHz << 16); ours added (\| list size << 16); list entries (bit i = `Edid_M<i>`) Windows already had, and refused (first status). |
 | `Edid_Timeouts`, `Edid_Gates` | DDC timeouts; controller clock gates found closed. |
 | `Mset_Step`, `Mset_Status` | Last mode set stage: 1 clocks, 2 VP0 programmed, 3 PLL, 4 DCLK on the PHY, 7 SCDC, 10 lanes, 11 audio, 12 done. A hang or bugcheck leaves the last stage reached. Status is an NTSTATUS. |
 | `Mset_PllStatus`, `Mset_LaneStatus`, `Mset_Restore`, `Mset_RestoreMode` | GRF lock status words (0x0E or 0x0F typical); the restore after a failure. |
+| `Mset_Yuv420` | 1: the mode set sends YCbCr 4:2:0 (`Mset_W_DspCtrl` 0x0001800E, `Mset_W_IfCtrl` 0x80200033, `Mset_W_ClkCtrl` 4 at 4K60), 0: RGB. |
 | `Mset_W_*` | Every VP0 and Esmart0 value written. At 2560x1440@60: DspCtrl 0xF, HTotalHsEnd 0x0AA00020, HActStEnd 0x00700A70, VTotalVsEnd 0x05C90005, VActStEnd 0x002605C6, PreScan 0x05130020, ClkCtrl 1, IfCtrl 0x80000033, Vir 0xA00, YrgbMst = `Hpd_ReservePa`, ActInfo 0x059F09FF. |
 | `Dsi_Step` | Panel restore stage (3 done). |
 | `Aud_Status` | 1 when audio was set up. |
+| `Aud_JackOpen`, `Aud_JackSent`, `Aud_JackSends`, `Aud_JackAsks` | HdmiAudioJack: the callback object's NTSTATUS; the presence last sent to csaudiork3x (1 audio possible, 0 not); how many sends; how many csaudiork3x announcements were answered. |
 | `Scan_Switch` | Where Esmart0 reads: 1 the firmware's framebuffer, 2 the driver's. |
 | `Chk1_*` (+3 s), `Chk2_*` (+10 s) | After each mode set or panel restore: Flips, Scanned, Copied, NotMapped, Invisible, Mismatch, Refused (W << 16 \| H), Maps, Showing, ScanAddr, Fb, Mmu0/Mmu1 status and fault address. |
 | `Chk1_VpRaw` | VP0 interrupt raw status 3 s after the mode set. Bit 4: VP0 asked for pixels and got none (window fetch failing: address, IOMMU, bandwidth). |
@@ -180,6 +253,12 @@ Level 3, DSI boot: plug HDMI: `Hpd_Children 2`, the desktop on HDMI
 (`Hpd_CommitTarget 1`, `Mset_Step 12`), panel backlight off. Unplug:
 `Hpd_CommitTarget 0`, `Dsi_Step 3`, `Scan_Switch 1`, picture on the panel.
 
+Next to DisplayPort (`UsbcDpHdmi` 1, a Vita Pro panel boot, nothing on
+USB-C): `Dp_Panel 1`, `Hdx_On 1`, `Hpd_Children 3`, `Hdx_Owner 0`. Plug
+HDMI: `Hpd_State 1`, `Hdx_Owner 1`, `Hpd_Indicate 0`, the TV as a second
+display next to the panel (`Dp_Commit` with source 1 on target 2,
+`Mset_Step 12`). Unplug: `Hdx_Owner 0`, the TV gone, the panel alone.
+
 A black HDMI desktop: run `HdmiDiag` 1, then 2, then 0, each from a
 cleared trace and a cold boot, and send the screen, `Mset_W_*`, `Chk1_*`,
 `Chk2_*`, `Per_*`, `Blk_*`, `Hpd_IsSup`, `Hpd_Enum` and `Hpd_Commit*`.
@@ -195,8 +274,11 @@ hive loaded (`reg load`).
 
 ## Known issues
 
-- One VidPN source unless `HdmiExtend` is on: no extended desktop on a DSI
-  boot. Clone and extend VidPNs are refused.
+- One VidPN source unless `HdmiExtend` is on or DisplayPort is next to the
+  panel (`UsbcDpHdmi`): otherwise no extended desktop on a DSI boot. Clone
+  VidPNs are refused.
+- Next to DisplayPort (`UsbcDpHdmi`), HDMI and DisplayPort are never shown
+  at once; the second waits for the first to be unplugged.
 - Above 340 MHz TMDS only with scrambling, for a sink with SCDC
   ([DISPLAY-MODES.md](DISPLAY-MODES.md)). 4-pixel-unaligned
   widths (1366) and interlaced modes are not offered.
@@ -207,9 +289,12 @@ hive loaded (`reg load`).
 - Windows' boot animation looks squashed on a 2560x1440 primary after a
   mode set on a DSI boot: it is drawn at the panel's aspect. It ends when
   DWM takes over; the driver scales nothing there.
-- The audio driver (woa-rockchip) is not told about hot-plug and has no
-  jack state, so Windows shows the HDMI endpoint with or without a
-  monitor. The controller keeps the firmware's format (I2S from SAI6, 2 ch,
+- The audio driver (woa-rockchip) is told about hot-plug only with
+  `HdmiAudioJack` 1 (the default) and a csaudiork3x that takes
+  `CSAudioEndpointTypeHdmi` (audjack.c, audjack_calc.h): the HDMI endpoint
+  is then active only while a monitor with HDMI audio is connected and
+  driven. An older csaudiork3x shows the endpoint with or without a
+  monitor, as before. The controller keeps the firmware's format (I2S from SAI6, 2 ch,
   48 kHz, 24-bit in 32-bit slots, N 6144, CTS from the TMDS rate), so ACR
   stays valid while SAI6 is stopped, and the driver rewrites it after each
   mode set. The link may drop for a moment during a mode set.

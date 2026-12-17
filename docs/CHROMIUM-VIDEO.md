@@ -241,6 +241,10 @@ Device Parameters keys (GPU0 with the `maliwddm` subkey, RKCP0383).
 
 ## C1: feature level 11_0 for the GPU process (`UmdReportFL11`)
 
+This section describes the state up to 2857. Compute shaders came with
+2858; since 2859 every program but the desktop gets 11_0, with hull and
+domain shaders ([SETTINGS.md](SETTINGS.md)).
+
 `UmdReportFL11` 1 (GPU0 Device Parameters, default 1 since 2026-11-26, 0 turns it off, read at every
 adapter query, so a new GPU process sees a change without a reboot)
 applies only in msedge.exe, chrome.exe or msedgewebview2.exe with

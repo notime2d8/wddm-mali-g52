@@ -112,6 +112,7 @@
 
 /* VOP2 */
 #define MW_VOP_DP0_IF_CTRL      0x18Cu
+#define MW_VOP_HDMI0_IF_CTRL    0x184u
 #define MW_VP1_BASE             0xD00u
 #define MW_VOP_LINE_FLAG1       0x074u
 #define MW_VOP_VP1_INT_CLR      0x0B4u
@@ -499,6 +500,223 @@ MW_HC_INLINE int MwDpTimingOk(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixel
     return MwVpllFor(T->Clock, &v);
 }
 
+/* ---- DP on VP0: the pixel clock from a GPLL or CPLL divider ----
+ *
+ * With the panel on VP1 (and VPLL the panel's), DP goes where Android has
+ * it on the Vita Pro (register and clock dumps of December 1, 2026):
+ * VP0, dclk_vp0 on dclk_vp0_src,
+ * dclk_vp0_src = GPLL 1188 MHz / 8 = 148.5 MHz for 1920x1080 at 60 Hz;
+ * DP0_IF_CTRL 0x33 (EN, DCLK_OUT_EN, MUX 0, PIN_POL 3), VP0_DSP_CTRL 0xf,
+ * VP0_CLK_CTRL 1, the controller in dual pixel mode. No PLL is retuned:
+ * GPLL and CPLL are the system's and stay as they are, so a mode is
+ * offered when one of their dividers (1 to 256, dclk_vp0_src's 8 bits)
+ * lands within TolPpm of its clock. DisplayPort's stream clock is carried
+ * in the MSA (Mvid/Nvid, measured by the controller), so the sink follows
+ * the clock that is really sent; the refresh rate moves by the same
+ * fraction. Exact from GPLL 1188 MHz: 594 (/2), 297 (/4), 148.5 (/8),
+ * 108 (/11), 74.25 (/16), 54 (/22), 27 (/44); from CPLL 1000 MHz: 40
+ * (/25), 25 (/40). */
+typedef struct _MW_DP_DCLK {
+    mwh_u32 Parent;             /* MW_DCLK_GPLL or MW_DCLK_CPLL */
+    mwh_u32 Div;
+    mwh_u32 Khz;                /* the clock that results */
+    mwh_u32 Ppm;                /* how far from the mode's, parts per million */
+} MW_DP_DCLK;
+
+MW_HC_INLINE int MwDpDclkFor(mwh_u32 PixelKhz, mwh_u32 GpllKhz, mwh_u32 CpllKhz, mwh_u32 TolPpm, MW_DP_DCLK *C)
+{
+    const mwh_u32 rate[2] = { GpllKhz, CpllKhz };
+    const mwh_u32 parent[2] = { MW_DCLK_GPLL, MW_DCLK_CPLL };
+    mwh_u32 best = 0xFFFFFFFFu;
+
+    if (PixelKhz == 0)
+        return 0;
+    for (unsigned i = 0; i < 2; i++) {
+        mwh_u32 d0;
+        if (rate[i] == 0)
+            continue;
+        d0 = rate[i] / PixelKhz;
+        for (mwh_u32 d = d0; d <= d0 + 1; d++) {
+            mwh_u32 khz, diff;
+            unsigned long long ppm;
+            if (d < 1 || d > 256)
+                continue;
+            khz = (rate[i] + d / 2) / d;
+            diff = khz > PixelKhz ? khz - PixelKhz : PixelKhz - khz;
+            ppm = (unsigned long long)diff * 1000000ull / PixelKhz;
+            if (ppm < best) {
+                best = (mwh_u32)ppm;
+                C->Parent = parent[i];
+                C->Div = d;
+                C->Khz = khz;
+                C->Ppm = (mwh_u32)ppm;
+            }
+        }
+    }
+    return best != 0xFFFFFFFFu && best <= TolPpm;
+}
+
+/* VP0's limits for DP: the port's 4096 x 2304 (hdmi_calc.h) and, for the
+ * clock, the firmware's and the vendor 6.1 kernel's 600 MHz. The link and
+ * the framebuffer (MaxPixels) decide long before that. */
+#define MW_DP_VP0_MAX_KHZ       600000u
+
+/* ---- DP on VP2 (TripleDisplay): the port nothing else uses ----
+ *
+ * With the panel at home on VP1 and HDMI on VP0, DisplayPort goes on VP2,
+ * the port the vendor kernel's device tree gives it on this handheld
+ * (rk3576-rg-vita-pro.dts: dsi_in_vp1, hdmi_in_vp0, dp0_in_vp2; Android
+ * itself never used VP2). From the vendor kernel 6.1.172:
+ *
+ *   port        rk3576_vop_video_ports[2]: dclk_max 150 MHz, one pixel per
+ *               clock (pixel_rate 1), no VOP_FEATURE_OUTPUT_10BIT, so
+ *               vop2_crtc_setup_output_mode turns the DP encoder's AAAA
+ *               into P888. Its max_output is 1920 x 1920; mainline's
+ *               (linux 7.4-rc6 rockchip_vop2_reg.c) is 1920 x 1080, the
+ *               size used here.
+ *   interface   dp0_mux is DP0_IF_CTRL [3:2] = the port's id
+ *               (rk3576_vop2 if config: VOP_CTRL_SET(dp0_mux, vp id)), and
+ *               dp0_pixclk_div (bit 20) is 1 on a one-pixel port
+ *               (rk3576_calc_cru_cfg), as on VP1.
+ *   window      Esmart2: possible_vp_mask VP0 | VP2, layer_sel_id 2 on
+ *               VP2, AXI bus 1 with read IDs 0x0a and 0x0b
+ *               (rk3576_vop_win_data; dual_calc.h MwEsmartWrites,
+ *               MwEsmartLayerId). OVL_LAYER_SEL(2) 0xfff2 and AXI_CTRL
+ *               0x00010002 are what that kernel left on the TaishanPi 3M
+ *               with its panel on VP2 through Esmart2 (tests/dual-host).
+ *   line buffer SYS_PD_CTRL (0x034) [7:6] is the Esmart line buffer mode
+ *               (rk3576_vop_ctrl esmart_lb_mode, a mask-written field):
+ *               3 is VOP3_ESMART_4K_4K_2K_2K_MODE, the vendor default for
+ *               this chip, all four Esmart windows with Esmart2 and
+ *               Esmart3 half as wide as their 4096 (2048: 1920 fits); 2 is
+ *               4K_4K_4K, without Esmart3. Android on the Vita reads
+ *               0x00c000c0 there. The firmware writes 0 to the register
+ *               (Vop2Dxe.c) and the driver has never read it under
+ *               Windows, so dp.c writes Android's value, mask and field,
+ *               before Esmart2 is first enabled.
+ *   clock       dclk_vp2_src is CLKSEL_CON147 [10:8] parent, [7:0]
+ *               divider - 1, gate GATE_CON61 bit 12; DCLK_VP2 is CON147
+ *               bit 13 (0: dclk_vp2_src), gate GATE_CON62 bit 1
+ *               (clk-rk3576.c; dual_calc.h MwDclkWrites). VPLL is the
+ *               panel's, so the clock is a GPLL or CPLL divider as on VP0
+ *               (MwDpDclkFor): GPLL 1188 MHz / 8 = 148.5 MHz for
+ *               1920x1080 at 60 Hz, inside the port's 150 MHz. */
+#define MW_VP2_MAX_W            1920u
+#define MW_VP2_MAX_H            1080u
+#define MW_VP2_MAX_KHZ          150000u
+#define MW_DP_TRI_VP            2u
+#define MW_VOP_SYS_PD_CTRL      0x034u
+#define MW_ESMART_LB_MODE(m)    (0x3u << 22 | ((mwh_u32)(m) & 3u) << 6)
+#define MW_ESMART_LB_4K4K2K2K   3u
+
+/* The Esmart window DP is shown through on its port: Esmart0 on VP0,
+ * Esmart1 on VP1, Esmart2 on VP2. */
+MW_HC_INLINE unsigned MwDpEsmartOf(unsigned Vp)
+{
+    return Vp == 0 ? 0u : Vp == MW_DP_TRI_VP ? 2u : MW_DP_ESMART;
+}
+
+/* Is DP's clock on this port a GPLL or CPLL divider (VP0, VP2) and not
+ * VPLL (VP1)? */
+MW_HC_INLINE int MwDpClockIsDivider(unsigned Vp)
+{
+    return Vp != 1;
+}
+
+/* A timing for DP on a port clocked by a GPLL or CPLL divider (VP0 or
+ * VP2): the controller's limits as MwDpTimingOk has them, the port's size
+ * and clock limits, a divider's clock within TolPpm that is itself within
+ * the port's limit, and a link that carries the clock that is sent, which
+ * may be the higher. */
+MW_HC_INLINE int MwDpTimingOkDiv(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixels, mwh_u32 GpllKhz,
+                                 mwh_u32 CpllKhz, mwh_u32 TolPpm, mwh_u32 MaxW, mwh_u32 MaxH, mwh_u32 MaxKhz)
+{
+    MW_DP_DCLK c;
+    mwh_u32 hfp, hs, hbp;
+
+    if (T->Clock < MW_DP_MIN_KHZ || T->Clock > MaxKhz)
+        return 0;
+    if (T->HDisplay == 0 || T->VDisplay == 0 || T->HDisplay > MaxW || T->VDisplay > MaxH)
+        return 0;
+    if ((T->HDisplay & 3) != 0 || (mwh_u32)T->HDisplay * T->VDisplay > MaxPixels)
+        return 0;
+    if (!(T->HSyncStart > T->HDisplay && T->HSyncEnd > T->HSyncStart && T->HTotal > T->HSyncEnd))
+        return 0;
+    if (!(T->VSyncStart > T->VDisplay && T->VSyncEnd > T->VSyncStart && T->VTotal > T->VSyncEnd))
+        return 0;
+    hfp = (mwh_u32)T->HSyncStart - T->HDisplay;
+    hs = (mwh_u32)T->HSyncEnd - T->HSyncStart;
+    hbp = (mwh_u32)T->HTotal - T->HSyncEnd;
+    if ((hfp & 1) != 0 || hs < 9 || hbp < 16)
+        return 0;
+    if (!MwDpDclkFor(T->Clock, GpllKhz, CpllKhz, TolPpm, &c) || c.Khz > MaxKhz)
+        return 0;
+    return MwDpLinkCarries(c.Khz > T->Clock ? c.Khz : T->Clock, Rate, MW_DP_LANES);
+}
+
+/* MwDpTimingOk for DP on VP0: the same controller limits, VP0's size, and
+ * a clock a GPLL or CPLL divider makes within TolPpm. Two lanes carry at
+ * most 348.75 MHz, so the port's 600 MHz never decides. */
+MW_HC_INLINE int MwDpTimingOkVp0(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixels, mwh_u32 GpllKhz,
+                                 mwh_u32 CpllKhz, mwh_u32 TolPpm)
+{
+    return MwDpTimingOkDiv(T, Rate, MaxPixels, GpllKhz, CpllKhz, TolPpm, MW_VP0_MAX_W, MW_VP0_MAX_H,
+                           MW_DP_VP0_MAX_KHZ);
+}
+
+/* And on VP2: 1920 x 1080 and 150 MHz at most. */
+MW_HC_INLINE int MwDpTimingOkVp2(const MW_TIMING *T, mwh_u32 Rate, mwh_u32 MaxPixels, mwh_u32 GpllKhz,
+                                 mwh_u32 CpllKhz, mwh_u32 TolPpm)
+{
+    return MwDpTimingOkDiv(T, Rate, MaxPixels, GpllKhz, CpllKhz, TolPpm, MW_VP2_MAX_W, MW_VP2_MAX_H,
+                           MW_VP2_MAX_KHZ);
+}
+
+/* The EDID's modes for DP on VP0, or on VP2 (Vp). */
+MW_HC_INLINE mwh_u32 MwDpModesDiv(const mwh_u8 *E, mwh_u32 Len, unsigned Vp, mwh_u32 Rate, mwh_u32 MaxPixels,
+                                  mwh_u32 GpllKhz, mwh_u32 CpllKhz, mwh_u32 TolPpm, MW_TIMING *Out, mwh_u32 Max)
+{
+    MW_TIMING all[48];
+    mwh_u32 n = MwHdmiModes(E, Len, MaxPixels, all, 48), k = 0;
+
+    for (mwh_u32 i = 0; i < n && k < Max; i++)
+        if (Vp == MW_DP_TRI_VP ? MwDpTimingOkVp2(&all[i], Rate, MaxPixels, GpllKhz, CpllKhz, TolPpm)
+                               : MwDpTimingOkVp0(&all[i], Rate, MaxPixels, GpllKhz, CpllKhz, TolPpm))
+            Out[k++] = all[i];
+    return k;
+}
+
+MW_HC_INLINE mwh_u32 MwDpModesVp0(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u32 MaxPixels, mwh_u32 GpllKhz,
+                                  mwh_u32 CpllKhz, mwh_u32 TolPpm, MW_TIMING *Out, mwh_u32 Max)
+{
+    return MwDpModesDiv(E, Len, 0, Rate, MaxPixels, GpllKhz, CpllKhz, TolPpm, Out, Max);
+}
+
+/* TripleDisplay (hpd.c MwHpdStart): are the panel, HDMI and DisplayPort
+ * reported as three targets with three sources? What hpd.c logs as
+ * Tri_Why: 0 yes; 1 the setting is off; 2 UsbcDp is off; 3 not a panel
+ * boot with the driver's own mode sets and a panel it knows; 4 the panel
+ * is not at home on VP1; 5 no framebuffer for DP; 6 no monitor on HDMI at
+ * start (the panel and DisplayPort are then two displays as without the
+ * setting, DisplayPort on VP0). hpd.c adds 7: the firmware's alt mode or
+ * the DP sink is not there. */
+MW_HC_INLINE unsigned MwTriWhy(int Setting, int UsbcDp, int PanelBoot, unsigned PanelHome, int DpFb, int HdmiThere)
+{
+    if (!Setting)
+        return 1;
+    if (!UsbcDp)
+        return 2;
+    if (!PanelBoot)
+        return 3;
+    if (PanelHome != 1)
+        return 4;
+    if (!DpFb)
+        return 5;
+    if (!HdmiThere)
+        return 6;
+    return 0;
+}
+
 /* The EDID's modes (hdmi_calc.h MwHdmiModes: the same sources, the same
  * order) that MwDpTimingOk takes at Rate. */
 MW_HC_INLINE mwh_u32 MwDpModes(const mwh_u8 *E, mwh_u32 Len, mwh_u32 Rate, mwh_u32 MaxPixels,
@@ -574,10 +792,52 @@ MW_HC_INLINE mwh_u32 MwDp0IfStaged(mwh_u32 IfCtrl)
     return IfCtrl & ~MW_IF_EN;
 }
 
+/* The port's registers for DP: MwVpRegsPort's, with the output mode the
+ * port has. VP0 and VP1 are 10-bit ports and take AAAA; VP2 is not and
+ * takes P888 with no dither bit, as the vendor kernel's VP2_DSP_CTRL has
+ * it for an RGB888 bus (0 in its TaishanPi 3M dump, tests/dual-host). On
+ * VP2 DP0_IF_CTRL is 0x8010003b for a mode with both syncs positive: EN,
+ * DCLK_OUT_EN, MUX 2, PIN_POL 3, PCLK_DIV, CFG_DONE_IMD. */
+MW_HC_INLINE void MwDpVpRegs(const MW_TIMING *T, unsigned Vp, MW_VP_REGS *R)
+{
+    MwVpRegsPort(T, 0, Vp, R);
+    if (Vp == MW_DP_TRI_VP)
+        R->DspCtrl = MW_VP_OUT_MODE_P888;
+}
+
 /* What hpd.c shows each DP-extend target through: HDMI (target 0) Esmart0
  * on VP0 as always, DP (target 1) Esmart1 on VP1. */
 #define MW_DPX_HDMI             0u
 #define MW_DPX_DP               1u
+#define MW_DPX_NOCHILD          0xFFFFFFFFu     /* a panel boot with DP: no HDMI child */
+
+/* The same for either arrangement. DpVp 1 (an HDMI boot, or a panel boot
+ * with the panel on VP0): as MwDpDualWin. DpVp 0 (a panel boot with the
+ * panel at home on PanelHome, VP1 or VP2): target 0 is the panel through
+ * Esmart1 on its port, DP has Esmart0 on VP0. */
+MW_HC_INLINE int MwDpDualWinVp(unsigned Target, unsigned DpVp, unsigned PanelHome, MW_DUAL_WIN *W)
+{
+    unsigned esmart, vp;
+
+    if (Target == MW_DPX_HDMI) {
+        esmart = (PanelHome == 1 || PanelHome == 2) ? 1 : 0;
+        vp = (PanelHome == 1 || PanelHome == 2) ? PanelHome : 0;
+    } else if (Target == MW_DPX_DP) {
+        esmart = DpVp == 0 ? 0 : MW_DP_ESMART;
+        vp = DpVp == 0 ? 0 : 1;
+    } else {
+        return 0;
+    }
+    /* Two targets through one window is no arrangement at all. */
+    if (Target == MW_DPX_HDMI && DpVp == 0 && esmart == 0)
+        return 0;
+    W->Esmart = esmart;
+    W->Vp = vp;
+    W->Mst = MW_ESMART_BASE(esmart) + MW_ESMART_YRGB_MST;
+    W->Vir = MW_ESMART_BASE(esmart) + MW_ESMART_VIR;
+    W->CfgDone = MwCfgDone(vp);
+    return 1;
+}
 
 MW_HC_INLINE int MwDpDualWin(unsigned Target, MW_DUAL_WIN *W)
 {
@@ -598,4 +858,153 @@ MW_HC_INLINE int MwDpDualWin(unsigned Target, MW_DUAL_WIN *W)
     W->Vir = MW_ESMART_BASE(esmart) + MW_ESMART_VIR;
     W->CfgDone = MwCfgDone(vp);
     return 1;
+}
+
+/* ---- audio (DpAudio, dp.c DpAudio*) ----
+ *
+ * DisplayPort audio on the RK3576 is the SoC's SPDIF transmitter spdif_tx3
+ * feeding the controller's SPDIF input inside the chip (vendor rk3576.dtsi
+ * spdif_tx3; the Vita's dp0_sound: cpu = spdif_tx3, codec = dp0). The
+ * transmitter is the audio driver's (woa-rk3576 csaudiork3x, the "dp"
+ * topology); the controller side is here, as the vendor kernel's dw-dp.c
+ * dw_dp_audio_hw_params, _startup and _infoframe_send for 2 channels of
+ * 24-bit L-PCM on SPDIF:
+ *
+ *   0x400 AUD_CONFIG1   [0] input 1 = SPDIF, [4:1] data lanes in use = 1,
+ *                       [9:5] sample width = 24, [14:12] channels - 1 = 1
+ *   0x500 SDP_VERTICAL_CTRL    [0] audio timestamp, [1] audio stream,
+ *                              [2] the SDP of register bank 0
+ *   0x504 SDP_HORIZONTAL_CTRL  [1] audio stream
+ *   0x600 SDP register bank 0  the audio InfoFrame: header 00 84 1B 48,
+ *                              then data bytes 0-3 = 01 00 00 00 (CC = 2
+ *                              channels, the rest "refer to stream")
+ *
+ * Android on the Vita with DP sound set up (notes/display/android-dp):
+ * 0x400 = 0x12001201 (after a 16-bit stream closed: lanes 0), 0x500 = 7,
+ * 0x504 = 2, 0x600 = 0x481B8400, 0x604 = 1. Nothing else in the driver uses
+ * an SDP register bank, so bank 0 is free.
+ *
+ * The firmware says whether the transmitter is clocked (edk2-rk3576
+ * DwHdmiQpAudio.c, PcdDpAudioPreset): CRU CLKSEL_CON160 [10:8] = 2
+ * (clk_audio_frac_1, 24.576 MHz) and [7:0] = 0 (divide by 1), with
+ * GATE_CON67 bits 11 (hclk_spdif_tx3) and 14 (mclk_spdif_tx3) open. The
+ * reset value selects the 24 MHz oscillator divided by 2. Without that
+ * clock nothing here is written and the DisplayPort endpoint stays
+ * unplugged. */
+
+#define MW_DP_AUD_CONFIG1       0x400u
+#define MW_DP_AUD_INF_SPDIF     (1u << 0)
+#define MW_DP_AUD_DATA_IN_MASK  (0xFu << 1)
+#define MW_DP_AUD_DATA_IN(n)    ((mwh_u32)(n) << 1)
+#define MW_DP_AUD_WIDTH_MASK    (0x1Fu << 5)
+#define MW_DP_AUD_WIDTH(n)      ((mwh_u32)(n) << 5)
+#define MW_DP_AUD_HBR           (1u << 10)
+#define MW_DP_AUD_CH_MASK       (7u << 12)
+#define MW_DP_AUD_CH(n)         ((mwh_u32)((n) - 1) << 12)
+#define MW_DP_AUD_MUTE          (1u << 15)
+#define MW_DP_SDP_VERTICAL      0x500u
+#define MW_DP_SDP_HORIZONTAL    0x504u
+#define MW_DP_SDP_AUD_TIMESTAMP (1u << 0)
+#define MW_DP_SDP_AUD_STREAM    (1u << 1)
+#define MW_DP_SDP_BANK0_EN      (1u << 2)
+#define MW_DP_SDP_BANK0         0x600u
+#define MW_DP_SDP_BANK_WORDS    9u
+#define MW_DP_AUDI_HEADER       0x481B8400u     /* HB0 0, HB1 0x84, HB2 0x1B, HB3 0x48 */
+#define MW_DP_AUDI_DATA0        0x00000001u     /* DB0: CC = 1, 2 channels */
+
+#define MW_CRU_CLKSEL160        0x580u          /* mclk_spdif_tx3: [10:8] source, [7:0] divider - 1 */
+#define MW_CRU_GATE67           0x90Cu
+#define MW_SPDIF3_GATES         ((1u << 11) | (1u << 14))
+
+/* AUD_CONFIG1 for the stream: the bits other than the fields set here
+ * (the timestamp version, the packet id) stay as they are. */
+MW_HC_INLINE mwh_u32 MwDpAudConfig(mwh_u32 Old, int On)
+{
+    mwh_u32 v = Old & ~(MW_DP_AUD_INF_SPDIF | MW_DP_AUD_DATA_IN_MASK | MW_DP_AUD_WIDTH_MASK | MW_DP_AUD_HBR |
+                        MW_DP_AUD_CH_MASK | MW_DP_AUD_MUTE);
+
+    v |= MW_DP_AUD_INF_SPDIF | MW_DP_AUD_WIDTH(24) | MW_DP_AUD_CH(2);
+    if (On)
+        v |= MW_DP_AUD_DATA_IN(1);
+    return v;
+}
+
+/* Did the firmware clock spdif_tx3 (see above)? Its mclk is
+ * clk_audio_frac_1 / 1 = 24.576 MHz, 512 fs, as the vendor boards'
+ * dp0_sound: the controller samples the SPDIF signal with it, and at the
+ * first firmware's 256 fs (clk_audio_frac_0 / 1, 0x100) the sink stayed
+ * silent, so that one does not count. */
+MW_HC_INLINE int MwDpAudClocked(mwh_u32 Clksel160, mwh_u32 Gate67)
+{
+    return (Clksel160 & 0x7FFu) == 0x200u && (Gate67 & MW_SPDIF3_GATES) == 0;
+}
+
+/* Send audio on the link: DpAudio (0 never, 1 to a sink whose EDID
+ * declares basic audio, 2 to any sink), the transmitter clocked.
+ * Returns what dp.c logs as Dp_Audio: 0 the setting, 1 no clock from the
+ * firmware, 2 the sink declares no audio, 3 on. */
+MW_HC_INLINE int MwDpAudWanted(unsigned Setting, int Clocked, int BasicAudio)
+{
+    if (Setting == 0)
+        return 0;
+    if (!Clocked)
+        return 1;
+    if (Setting < 2 && !BasicAudio)
+        return 2;
+    return 3;
+}
+
+/* UsbcDpHotPlug: the firmware's DisplayPort hot-plug state, the
+ * VitaProUsbCDpState variable (edk2-rk3576 VitaUsbPort.h VITA_USB_DP_STATE,
+ * BatteryRuntimeDxe DpHotPlug.h), found only with its VitaProUsbcDpHotPlug
+ * option on. The firmware enters the alt mode for a screen plugged in
+ * after the start, either way up, sets the PHY, the lanes, AUX and the SBU
+ * bias for it and then forces HPD high; at a detach it forces HPD low.
+ * Generation moves at each. */
+typedef struct {
+    mwh_u32 Version;
+    mwh_u32 Generation;
+    mwh_u8 Ready;               /* lanes set for the screen there, HPD high */
+    mwh_u8 Cc;                  /* 1 or 2: the side they are set for */
+    mwh_u8 PinName;
+    mwh_u8 Step;
+    mwh_u8 LastEvent;           /* the firmware's last hot-plug trace entry, 0xD5..0xD9 */
+    mwh_u8 LastReason;
+    mwh_u16 Reserved;
+    mwh_u32 Entries;
+    mwh_u32 PhyRebuilds;
+} MW_DP_FW_STATE;
+
+#define MW_DP_FW_STATE_VERSION  1u
+#define MW_DPFW_PARK            1u      /* the link runs on lanes set for another screen: park it */
+#define MW_DPFW_GONE            2u      /* Windows was told of a screen: tell it that one is gone */
+#define MW_DPFW_RESCAN          4u      /* HPD is high again: lanes, DPCD and EDID read again */
+
+/* What a reading asks for, against the Generation last acted on. 0: the
+ * same as before (or not the layout this driver knows). Any change parks
+ * the link and forgets the sink, whatever happened in between: two moves
+ * within one reading (a screen swapped inside a second) are one. */
+MW_HC_INLINE unsigned MwDpFwAction(mwh_u32 LastGen, const MW_DP_FW_STATE *S, int Live, int Connected)
+{
+    unsigned a = 0;
+
+    if (S->Version != MW_DP_FW_STATE_VERSION || S->Generation == LastGen)
+        return 0;
+    if (Live)
+        a |= MW_DPFW_PARK;
+    if (Connected)
+        a |= MW_DPFW_GONE;
+    if (S->Ready)
+        a |= MW_DPFW_RESCAN;
+    return a;
+}
+
+/* With hot-plug, a DP child is reported at start with nothing behind it
+ * yet when the firmware had no screen to enter the mode with: on an HDMI
+ * boot always (DP is the second child next to HDMI), on a panel boot only
+ * with nothing on HDMI at start, since DP then takes HDMI's place as the
+ * second display for the session. */
+MW_HC_INLINE int MwDpWaitOk(int HotPlug, int PanelBoot, int HdmiThere)
+{
+    return HotPlug && (!PanelBoot || !HdmiThere);
 }

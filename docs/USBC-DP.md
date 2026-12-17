@@ -146,7 +146,7 @@ edk2 doc for why D is preferred and C works the same way.
 | `UsbcDp` | What it does |
 |---|---|
 | 0 or missing | Off. Nothing is mapped, nothing is reserved, the driver is what it was. |
-| 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. Ignored on a DSI boot and with `HdmiExtend` 1. |
+| 1 | At start, on an HDMI boot with `HdmiHpd` 3 (the HDMI default): DP's framebuffer is reserved (16 MiB, VP1's largest mode), and if the firmware entered the alt mode and a sink answers, DP is the second display. On a panel (DSI) boot with a known panel and `HdmiHpd` 3 set by hand, DP is the second display next to the panel instead (`Dp_Panel` 1). With the panel at home on VP1 HDMI is a third child and takes turns with DP on VP0 (`UsbcDpHdmi`, [HDMI-HPD.md](HDMI-HPD.md#hdmi-next-to-usb-c-displayport)); before 7.11.47.2795 HDMI was not offered in that mode. Ignored with `HdmiExtend` 1. |
 
 The firmware's half is the setup option "USB-C DisplayPort (experimental)"
 (Device Manager, RK3576 settings). Both are needed.
@@ -245,3 +245,24 @@ Back out: `UsbcDp` 0 (or delete it), and the setup option Disabled.
 - A primary's refresh rate is looked up by its size (`MwDualSourceOf`, as
   HdmiExtend does): with HDMI and DP at the same resolution, source 1's
   primaries report source 0's rate.
+
+## DisplayPort on VP0 (the panel at home on VP1)
+
+From 7.11.44. Not run on the handheld. On a panel boot of a Vita Pro
+firmware that lights the panel on VP1 ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)),
+`UsbcDp` 1 puts DP where Android has it: VP0 through Esmart0, DCLK_VP0 on
+dclk_vp0_src, dclk_vp0_src a divider of GPLL (1188 MHz) or CPLL (1000 MHz):
+GPLL / 8 = 148.5 MHz for 1920x1080 at 60 Hz. No PLL is retuned; VPLL
+stays the panel's. A mode is offered when a divider lands within
+`DpClockTolPpm` (0.5 %) of its clock: 1080p60, 720p60, 4K30, 1600x900,
+1280x1024 at 60, 800x600 and 640x480 are; 2560x1440 at 60 (241.5 MHz) is
+not unless the tolerance is raised to 2 %. Still two lanes, RGB 8-bit, at
+most HBR2 (Android trained four lanes of HBR at 10-bit). The panel is
+child 0 and DP child 1. HDMI and DP share VP0, so they take turns: since
+7.11.47.2795 HDMI is child 2 and is polled, and whichever of the two was
+plugged first has VP0 (`UsbcDpHdmi`, [HDMI-HPD.md](HDMI-HPD.md#hdmi-next-to-usb-c-displayport)).
+Before that HDMI was not offered while `UsbcDp` was 1.
+
+Trace: `Dp_Vp` (0), `Dp_Gpll`, `Dp_Cpll` (kHz), `Dp_Dclk` (parent << 28 |
+divider << 20 | kHz; 0x00824414 is GPLL / 8 = 148500), `Dp_DclkPpm`,
+`Dp_Clksel145` (0x007 for GPLL / 8), `Dp_IfCtrl` (0x80000033 for 1080p60).

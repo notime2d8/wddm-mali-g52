@@ -41,6 +41,7 @@
  */
 #include "maliwddm.h"
 #include "wddm2.h"
+#include "vp0share_calc.h"
 
 /* The TaishanPi 3M's panel, as Tspi3mDsiPanel.c's NativeMode has it:
  * 800x1280, 71 MHz, HFP 52 HSYNC 8 HBP 48, VFP 15 VSYNC 6 VBP 16, both syncs
@@ -58,6 +59,51 @@ static void TspiPanel(MW_TIMING *T)
     T->VSyncStart = 1295;
     T->VSyncEnd = 1301;
     T->VTotal = 1317;
+}
+
+/* The Anbernic RG Vita Pro's TD4310, 1080x1920 portrait (mounted landscape),
+ * on MIPI0 as the Vita Pro firmware lights it (edk2-rk3576
+ * Platform/Anbernic/VitaPro RockchipPlatformLib.c mPanel.NativeMode:
+ * OscFreq 140020 kHz, HFP 50, HSYNC 4, HBP 50, VFP 15, VSYNC 4, VBP 32).
+ * The firmware's Vop2IfConfig rounds the CPLL divider up, CPLL / 8 =
+ * 125 MHz, and MwHdmiDsiRestore and the move to the second port do the
+ * same from this Clock, so the panel gets the clock it booted with. */
+static void VitaPanel(MW_TIMING *T)
+{
+    RtlZeroMemory(T, sizeof(*T));
+    T->Clock = 140020;
+    T->HDisplay = 1080;
+    T->HSyncStart = 1130;
+    T->HSyncEnd = 1134;
+    T->HTotal = 1184;
+    T->VDisplay = 1920;
+    T->VSyncStart = 1935;
+    T->VSyncEnd = 1939;
+    T->VTotal = 1971;
+}
+
+/* The firmware's DSI panel, known by the framebuffer it handed over. FALSE
+ * for a panel this driver has no timing for: no mode set and no HdmiExtend
+ * on that DSI boot, as before. *Port is the port the panel moves to while
+ * both outputs are in use (HdmiExtend), the one Linux runs it on: VP2 on
+ * the TaishanPi 3M, VP1 on the Vita Pro (the vendor kernel's dsi_in_vp1;
+ * vendor VP2 is 1920 wide at most and mainline's 1920x1080). Trace:
+ * Hpd_Panel (W << 16 | H of a known panel), Hpd_PanelTotals (what
+ * display.c has, W << 16 | H, for comparison with the table). */
+static BOOLEAN KnownPanel(MW_ADAPTER *A, MW_TIMING *T, ULONG *Port)
+{
+    if (A->Fb.Width == 800 && A->Fb.Height == 1280) {
+        TspiPanel(T);
+        *Port = 2;
+    } else if (A->Fb.Width == 1080 && A->Fb.Height == 1920) {
+        VitaPanel(T);
+        *Port = 1;
+    } else {
+        return FALSE;
+    }
+    MwLog(A, L"Hpd_Panel", (ULONG)T->HDisplay << 16 | T->VDisplay);
+    MwLog(A, L"Hpd_PanelTotals", A->TimingTotalW << 16 | (A->TimingTotalH & 0xFFFF));
+    return TRUE;
 }
 
 static void Lock(PKMUTEX M)
@@ -102,6 +148,8 @@ void MwHpdSettings(MW_ADAPTER *A)
     if (H->DebounceMs > 10000)
         H->DebounceMs = 10000;
     H->Audio = MwSetting(A, L"HdmiAudio", 1) != 0;
+    H->SdaDelayNs = MwSetting(A, L"HdmiSdaDelayNs", 360);
+    H->AudioNoEdid = MwSetting(A, L"HdmiAudioNoEdid", 1) != 0;
     H->Diag = MwSetting(A, L"HdmiDiag", 0);
     /* On by default since the board run of c435f07: with one VidPN source
      * and both displays connected the session keeps the HDMI desktop black;
@@ -118,16 +166,61 @@ void MwHpdSettings(MW_ADAPTER *A)
     H->ExtendSetting = MwSetting(A, L"HdmiExtend", 0) != 0;
     if (H->ExtendSetting)
         H->Exclusive = FALSE;
+    /* HdmiExtendPort: the port the panel moves to while both outputs are
+     * in use, 1 or 2. Unset (0): the known panel's own (KnownPanel). */
+    H->PanelPortSetting = MwSetting(A, L"HdmiExtendPort", 0);
+    if (H->PanelPortSetting != 1 && H->PanelPortSetting != 2)
+        H->PanelPortSetting = 0;
+    /* HdmiAudioJack (default 1): tell the woa-rk3576 audio driver whether
+     * HDMI can carry audio now (audjack.c). */
+    H->AudJackSetting = MwSetting(A, L"HdmiAudioJack", 1) != 0;
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
-    /* UsbcDp (dp.c, docs/USBC-DP.md), off by default: on an HDMI boot whose
+    /* UsbcDp (dp.c, docs/USBC-DP.md), on by default since 7.11.47.2768 (it
+     * does nothing unless the firmware reports DisplayPort): on an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source.
      * Like HdmiExtend it needs the driver's own mode sets (level 3). */
-    H->Dp.Setting = MwSetting(A, L"UsbcDp", 0) != 0;
+    H->Dp.Setting = MwSetting(A, L"UsbcDp", 1) != 0;
     MwLog(A, L"Dp_Setting", H->Dp.Setting);
+    /* UsbcDpHotPlug (maliwddm.h MW_DP), default 1: follow the firmware's
+     * DisplayPort hot-plug when its option is on; 0 never. */
+    H->Dp.HotPlugSetting = MwSetting(A, L"UsbcDpHotPlug", 1) != 0;
+    /* DpAudio (dp.c DpAudioSetup), default 1: sound on the DisplayPort link
+     * when the firmware clocked the SoC's spdif_tx3 for it (its DisplayPort
+     * audio option) and the monitor's EDID declares audio; 2: to any
+     * monitor; 0: never. Without the firmware's clock nothing changes. */
+    H->Dp.AudioSetting = MwSetting(A, L"DpAudio", 1);
+    MwLog(A, L"Dp_AudioSetting", H->Dp.AudioSetting);
+    /* TripleDisplay (docs/SETTINGS.md), off by default: with UsbcDp, on a
+     * boot with the panel at home on VP1 and a monitor on HDMI at start,
+     * the panel, HDMI and DisplayPort as three displays, DisplayPort on
+     * VP2 through Esmart2 (dp_calc.h). MwHpdStart decides. */
+    H->TripleSetting = MwSetting(A, L"TripleDisplay", 0) != 0;
+    MwLog(A, L"Tri_Setting", H->TripleSetting);
+    /* UsbcDpHdmi (vp0share_calc.h), default 1: on a panel boot with
+     * DisplayPort next to the panel, HDMI is a child too and its HPD is
+     * polled; HDMI and DisplayPort take turns on VP0, the first plugged
+     * keeping it (2: HDMI first, 3: DisplayPort first). 0: HDMI is no
+     * child then, as before 7.11.47.2795. MwHpdStart decides. */
+    H->Hdx.Setting = MwVp0ShareSetting(MwSetting(A, L"UsbcDpHdmi", MW_VSH_SET_DEFAULT));
+    MwLog(A, L"Hdx_Setting", H->Hdx.Setting);
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
     H->ScrambleSetting = MwSetting(A, L"HdmiScrambling", 1) != 0;
     MwLog(A, L"Hpd_Scrambling", H->ScrambleSetting);
+    /* HdmiYuv420 (default 1): YCbCr 4:2:0 for the CTA modes a sink takes
+     * only so (4K at 50 and 60 Hz on a TV whose input is in its standard
+     * HDMI format), offered in Settings but never the default; 2 may also
+     * be the default; 0 none (hdmi_calc.h MW_MODES_Y420). */
+    H->Yuv420Setting = MwSetting(A, L"HdmiYuv420", 1);
+    if (H->Yuv420Setting > 2)
+        H->Yuv420Setting = 2;
+    MwLog(A, L"Hpd_Yuv420", H->Yuv420Setting);
+    /* HdmiWinEdid (default 1): when the list has modes beyond what the
+     * EDID says as RGB (4:2:0, scrambled), Windows reads an EDID that
+     * admits them, or it never lists their refresh rates (hdmi_calc.h
+     * MwEdidForWindows). 0: the EDID as read. Trace Hpd_WinEdid. */
+    H->WinEdidSetting = MwSetting(A, L"HdmiWinEdid", 1) != 0;
+    MwLog(A, L"Hpd_WinEdidSet", H->WinEdidSetting);
     /* 3840x2160 by default: a 33 MB framebuffer, which MwHpdReserve
      * lowers to 2560x1600 when that much contiguous memory is not there. */
     H->ResMaxPixels = MwSetting(A, L"HdmiMaxPixels", 3840 * 2160);
@@ -144,6 +237,8 @@ void MwHpdSettings(MW_ADAPTER *A)
     MwLog(A, L"Hpd_Exclusive", H->Exclusive);
     MwLog(A, L"Hpd_Default60", H->Default60);
     MwLog(A, L"Hpd_ExtendSetting", H->ExtendSetting);
+    MwLog(A, L"Hpd_ExtendPortSetting", H->PanelPortSetting);
+    MwLog(A, L"Hpd_AudJackSetting", H->AudJackSetting);
 }
 
 /* Level 3: the framebuffer of the driver's own mode sets, allocated now,
@@ -181,9 +276,24 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
     /* UsbcDp: DP's own, for VP1's largest mode, entered in the IOMMU the
      * same way. */
     if (H->Dp.Setting) {
-        SIZE_T d = (SIZE_T)MW_VP1_MAX_W * MW_VP1_MAX_H * 4;
-        d = (d + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
+        /* DpMaxPixels (default 2560x1600, VP1's largest): a larger one only
+         * matters for DP on VP0 (the panel at home on VP1), where 3840x2160
+         * lets 4K at 30 Hz through (297 MHz = GPLL / 4, 7.1 of the 8.64
+         * Gbit/s of two HBR2 lanes); it costs that much more contiguous
+         * memory, so it is not the default. Clamped to VP0's 4096x2304;
+         * VP1's limit is kept when that much is not there. */
+        ULONG px = MwSetting(A, L"DpMaxPixels", MW_VP1_MAX_W * MW_VP1_MAX_H);
+        SIZE_T d;
+        if (px > MW_VP0_MAX_W * MW_VP0_MAX_H)
+            px = MW_VP0_MAX_W * MW_VP0_MAX_H;
+        if (px < MW_VP1_MAX_W * MW_VP1_MAX_H)
+            px = MW_VP1_MAX_W * MW_VP1_MAX_H;
+        d = ((SIZE_T)px * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
         H->Dp.ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(d, lo, hi, none, MmWriteCombined);
+        if (H->Dp.ResVa == NULL && px > MW_VP1_MAX_W * MW_VP1_MAX_H) {
+            d = ((SIZE_T)MW_VP1_MAX_W * MW_VP1_MAX_H * 4 + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
+            H->Dp.ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(d, lo, hi, none, MmWriteCombined);
+        }
         if (H->Dp.ResVa != NULL) {
             H->Dp.ResPa = MmGetPhysicalAddress(H->Dp.ResVa);
             H->Dp.ResBytes = d;
@@ -205,6 +315,25 @@ static void LogEdid(MW_ADAPTER *A)
     MwLog(A, L"Edid_Bytes", H->EdidSize);
     MwLog(A, L"Edid_Id", H->EdidSize ? ((ULONG)e[8] << 24 | (ULONG)e[9] << 16 | (ULONG)e[10] << 8 | e[11]) : 0);
     MwLog(A, L"Edid_Sink", H->Sink.IsHdmi | H->Sink.Scdc << 1 | H->Sink.BasicAudio << 2 | H->Sink.RgbQs << 3);
+    /* What decides the modes above 340 MHz and 4:2:0: the HDMI Forum
+     * block's Max_TMDS_Character_Rate (kHz, 0 none), the TMDS cap in use,
+     * the 4:2:0-only VIC count (bits 7:0) and the Capability Map (bits 9:8,
+     * 1 some SVDs, 2 all). The whole EDID as REG_BINARY in Edid_Raw. */
+    MwLog(A, L"Edid_HfMax", H->Sink.HfMaxKhz);
+    {
+        MW_EDID_LIMITS lim;
+        MwEdidLimitsHf(H->Edid, H->EdidSize, &lim, H->ScrambleSetting);
+        MwLog(A, L"Edid_MaxTmds", H->EdidSize ? lim.MaxClock : 0);
+    }
+    MwLog(A, L"Edid_Y420", H->Sink.Y420Only | (ULONG)H->Sink.Y420Cmdb << 8);
+    if (H->EdidSize != 0)
+        MwLogBytes(A, L"Edid_Raw", H->Edid, H->EdidSize);
+    /* Hpd_WinEdid: MW_WEDID_* (1 range clock, 2 range rates, 4 the 4:2:0
+     * VDB as an ordinary one, 8 the first DTD), 0 the EDID as read;
+     * Edid_RawWin the EDID Windows reads when it differs. */
+    MwLog(A, L"Hpd_WinEdid", H->WinEdidFix);
+    if (H->EdidSize != 0 && H->WinEdidFix != 0)
+        MwLogBytes(A, L"Edid_RawWin", H->WinEdid, H->EdidSize);
     MwLog(A, L"Edid_Modes", H->ModeCount);
     if (H->ModeCount != 0) {
         MwLog(A, L"Edid_Mode0", (ULONG)H->Modes[0].HDisplay << 16 | H->Modes[0].VDisplay);
@@ -212,13 +341,13 @@ static void LogEdid(MW_ADAPTER *A)
     }
     /* Every mode offered: Edid_M<i> is width << 16 | height, Edid_R<i> the
      * refresh rate in 1/100 Hz (5999 for 59.99 Hz), Edid_C<i> the clock in
-     * kHz. Up to 24 of them. */
+     * kHz, bit 31 set for a YCbCr 4:2:0 mode. Up to 24 of them. */
     for (ULONG i = 0; i < H->ModeCount && i < 24; i++) {
         static PCWSTR const fmt[3] = { L"Edid_M%02u", L"Edid_R%02u", L"Edid_C%02u" };
         ULONG v[3];
         v[0] = (ULONG)H->Modes[i].HDisplay << 16 | H->Modes[i].VDisplay;
         v[1] = (MwTimingMilliHz(&H->Modes[i]) + 5) / 10;
-        v[2] = H->Modes[i].Clock;
+        v[2] = H->Modes[i].Clock | (H->Modes[i].Yuv420 ? 0x80000000u : 0);
         for (ULONG j = 0; j < 3; j++) {
             WCHAR buf[16];
             UNICODE_STRING us;
@@ -260,6 +389,10 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
         MwEdidSink(H->Edid, H->EdidSize, &H->Sink);
     } else {
         H->Sink.IsHdmi = 1;                     /* the firmware's fallback marks the sink HDMI too */
+        /* HdmiAudioNoEdid (default 1): a monitor that gives no EDID cannot
+         * say it has speakers; the fallback already treats it as HDMI, so
+         * send it the fixed 48 kHz stereo stream too. */
+        H->Sink.BasicAudio = H->AudioNoEdid ? 1 : 0;
     }
     if (!H->HaveBootEdid && !H->Dsi && H->EdidSize >= 128) {
         RtlCopyMemory(H->BootEdid, H->Edid, 128);
@@ -268,7 +401,8 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
     same = !H->Dsi && (H->EdidSize == 0 ||
                        (H->HaveBootEdid && RtlCompareMemory(H->BootEdid, H->Edid, 128) == 128));
     if (H->Switch)
-        n = MwHdmiModesHf(H->Edid, H->EdidSize, H->ResMaxPixels, m, MW_HDMI_MODES, H->ScrambleSetting);
+        n = MwHdmiModesHf(H->Edid, H->EdidSize, H->ResMaxPixels, m, MW_HDMI_MODES,
+                          (H->ScrambleSetting ? MW_MODES_SCRAMBLE : 0) | (H->Yuv420Setting ? MW_MODES_Y420 : 0));
     H->ModeCount = 0;
     if (same) {
         MW_TIMING fw = H->FwTiming, known;
@@ -296,7 +430,14 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
     /* The preferred mode, the one Windows takes for a monitor it has no
      * saved arrangement for: the largest size at 60 Hz. */
     if (H->Default60 && !H->Dsi)
-        MwHdmiDefaultFirst(H->Modes, H->ModeCount);
+        MwHdmiDefaultFirstEx(H->Modes, H->ModeCount, H->Yuv420Setting >= 2);
+    /* What Windows reads of it (MwHpdQueryDeviceDescriptor). */
+    H->WinEdidFix = 0;
+    if (H->EdidSize != 0)
+        H->WinEdidFix = H->WinEdidSetting
+                            ? MwEdidForWindows(H->Edid, H->EdidSize, H->Modes, H->ModeCount,
+                                               H->Yuv420Setting >= 2, H->WinEdid)
+                            : 0;
     Unlock(&H->StateLock);
     LogEdid(A);
 }
@@ -352,6 +493,50 @@ static void Indicate(MW_ADAPTER *A, BOOLEAN Connected)
     IndicateOne(A, H->HdmiChild, Connected, L"Hpd_Indicate");
     if (excl && Connected)
         IndicateOne(A, 0, FALSE, L"Hpd_IndicatePanel");
+}
+
+/* UsbcDpHdmi: after HdmiThere or DpThere changed, who has VP0 and what
+ * Windows is told (vp0share_calc.h MwVp0Share). The one that goes is
+ * reported first, then the one that comes, so that Windows never sees
+ * HDMI and DisplayPort connected at once. Poll thread. Trace: Hdx_Owner
+ * (0 none, 1 HDMI, 2 DisplayPort), Hdx_Held (bit 0 HDMI there but
+ * waiting, bit 1 DisplayPort), Hdx_Changes, and the usual Hpd_Indicate,
+ * Dp_Indicate, Dp_Changes, Dp_Connected. */
+static void HdxUpdate(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_VSH_STATE s;
+
+    MwVp0Share(H->Hdx.Owner, H->Hdx.HdmiThere, H->Hdx.DpThere, H->Hdx.Setting, &s);
+    if (s.Owner != H->Hdx.Owner || s.Held != H->Hdx.Held) {
+        H->Hdx.Owner = s.Owner;
+        H->Hdx.Held = s.Held;
+        MwLog(A, L"Hdx_Owner", s.Owner);
+        MwLog(A, L"Hdx_Held", s.Held);
+        MwLog(A, L"Hdx_Changes", ++H->Hdx.Changes);
+    }
+    if (H->Connected && !s.ReportHdmi) {
+        H->Connected = FALSE;
+        IndicateOne(A, H->HdmiChild, FALSE, L"Hpd_Indicate");
+    }
+    if (H->Dp.Connected && !s.ReportDp) {
+        H->Dp.Connected = FALSE;
+        H->Dp.Changes++;
+        MwLog(A, L"Dp_Changes", H->Dp.Changes);
+        MwLog(A, L"Dp_Connected", FALSE);
+        IndicateOne(A, H->Dp.Child, FALSE, L"Dp_Indicate");
+    }
+    if (!H->Connected && s.ReportHdmi) {
+        H->Connected = TRUE;
+        IndicateOne(A, H->HdmiChild, TRUE, L"Hpd_Indicate");
+    }
+    if (!H->Dp.Connected && s.ReportDp) {
+        H->Dp.Connected = TRUE;
+        H->Dp.Changes++;
+        MwLog(A, L"Dp_Changes", H->Dp.Changes);
+        MwLog(A, L"Dp_Connected", TRUE);
+        IndicateOne(A, H->Dp.Child, TRUE, L"Dp_Indicate");
+    }
 }
 
 /* Something that can leave the screen black, stamped once after each mode
@@ -502,6 +687,60 @@ static void Periodic(MW_ADAPTER *A)
     }
 }
 
+/* UsbcDpHotPlug: once a second, the firmware's state (dp.c MwDpFwRead,
+ * dp_calc.h MwDpFwAction). When its Generation moved, HPD went low or
+ * high since the last reading: a link set up for the old screen is parked
+ * (the next mode set trains in full, on the new lanes), the sink is
+ * forgotten and Windows told it is gone, and with HPD high the lanes, DPCD
+ * and EDID are read again (MwDpStart). DpPoll's AUX check then finds the
+ * new screen, two readings in a row, as any other. TRUE: this round is
+ * done. Trace: Dp_FwGen (Generation | Ready << 31), Dp_FwCc (Cc | pin << 8
+ * | the firmware's last event << 16 | its reason << 24), Dp_FwChanges,
+ * Dp_FwFails, Dp_Present. */
+static BOOLEAN DpFwCheck(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    MW_DP_FW_STATE s;
+    unsigned act;
+
+    if (!MwDpFwRead(A, &s)) {
+        if ((++D->FwFails & 63) == 1)
+            MwLog(A, L"Dp_FwFails", D->FwFails);
+        return FALSE;
+    }
+    if (s.Generation == D->FwGen)
+        return FALSE;
+    act = MwDpFwAction(D->FwGen, &s, D->Live, D->Connected);
+    D->FwGen = s.Generation;
+    MwLog(A, L"Dp_FwChanges", ++D->FwChanges);
+    MwLog(A, L"Dp_FwGen", s.Generation | (ULONG)s.Ready << 31);
+    MwLog(A, L"Dp_FwCc", s.Cc | (ULONG)s.PinName << 8 | (ULONG)s.LastEvent << 16 | (ULONG)s.LastReason << 24);
+    Lock(&H->HwLock);
+    InterlockedExchange(&H->Busy, 1);
+    if (act & MW_DPFW_PARK)
+        MwDpPark(A);
+    D->Present = FALSE;
+    if (act & MW_DPFW_RESCAN)
+        (void)MwDpStart(A);
+    InterlockedExchange(&H->Busy, 0);
+    Unlock(&H->HwLock);
+    MwLog(A, L"Dp_Present", D->Present);
+    D->Misses = 0;
+    if (H->Hdx.On) {
+        /* Forgotten whether reported or held; DpPoll finds it again. */
+        H->Hdx.DpThere = FALSE;
+        HdxUpdate(A);
+    } else if (act & MW_DPFW_GONE) {
+        D->Connected = FALSE;
+        D->Changes++;
+        MwLog(A, L"Dp_Changes", D->Changes);
+        MwLog(A, L"Dp_Connected", FALSE);
+        IndicateOne(A, D->Child, FALSE, L"Dp_Indicate");
+    }
+    return TRUE;
+}
+
 /* UsbcDp: about once a second, is a DP sink there (dp.c MwDpSinkThere:
  * AUX answers, and an adapter has a monitor behind it). The firmware
  * forced the controller's HPD high and nobody hears the partner's HPD
@@ -517,10 +756,23 @@ static void DpPoll(MW_ADAPTER *A)
 
     if (++D->PollN % every != 0)
         return;
+    /* The display is off (every monitor Windows powered is out of D0): no
+     * AUX traffic until it is back. A sink plugged in meanwhile is found
+     * at the first checks after the display wakes. Trace: Dp_OffSkips. */
+    if (A->ChildOnMask == 0 && A->ChildOffMask != 0) {
+        if ((++D->OffSkips & 63) == 1)
+            MwLog(A, L"Dp_OffSkips", D->OffSkips);
+        D->Misses = 0;
+        return;
+    }
+    if (D->HotPlug && DpFwCheck(A))
+        return;
     Lock(&H->HwLock);
     there = MwDpSinkThere(A);
     Unlock(&H->HwLock);
-    if (there == D->Connected) {
+    /* UsbcDpHdmi: against what was seen, which while HDMI has VP0 is not
+     * what Windows was told. */
+    if (there == (H->Hdx.On ? H->Hdx.DpThere : D->Connected)) {
         D->Misses = 0;
         return;
     }
@@ -532,11 +784,17 @@ static void DpPoll(MW_ADAPTER *A)
         (void)MwDpReadEdid(A);
         Unlock(&H->HwLock);
     }
+    if (H->Hdx.On) {
+        H->Hdx.DpThere = there;
+        MwLog(A, L"Hdx_DpThere", there);
+        HdxUpdate(A);
+        return;
+    }
     D->Connected = there;
     D->Changes++;
     MwLog(A, L"Dp_Changes", D->Changes);
     MwLog(A, L"Dp_Connected", there);
-    IndicateOne(A, MW_DPX_DP, there, L"Dp_Indicate");
+    IndicateOne(A, D->Child, there, L"Dp_Indicate");
 }
 
 /* A scrambled mode: once every 2 s, does the sink still descramble (SCDC
@@ -586,8 +844,13 @@ static VOID HpdThread(PVOID Context)
         Periodic(a);
         if (H->Scrambling && H->Connected)
             ScrambleCheck(a);
+        /* HdmiAudioJack: the HDMI audio endpoint follows Connected and the
+         * sink (audjack.c); also answers csaudiork3x's announcement. */
+        MwAudJackPoll(a);
         if (H->Dp.On)
             DpPoll(a);
+        if (H->Dp.Panel && !H->Hdx.On)
+            continue;                           /* panel and DP without UsbcDpHdmi: HDMI is not a child */
         hpd = MwHdmiReadHpd(a, &raw);
         H->Polls++;
         if (raw != H->LastRaw) {
@@ -605,7 +868,9 @@ static VOID HpdThread(PVOID Context)
             continue;
         if (hpd)
             H->SeenHigh = TRUE;
-        if (hpd == H->Connected || (!hpd && !H->SeenHigh))
+        /* UsbcDpHdmi: against what was seen; Connected is what Windows was
+         * told, FALSE while DisplayPort has VP0. */
+        if (hpd == (H->Hdx.On ? H->Hdx.HdmiThere : H->Connected) || (!hpd && !H->SeenHigh))
             continue;
         H->Changes++;
         MwLog(a, L"Hpd_Changes", H->Changes);
@@ -613,11 +878,38 @@ static VOID HpdThread(PVOID Context)
         MwLog(a, L"Hpd_State", hpd);
         if (hpd)
             ReadEdid(a);
-        H->Connected = hpd;
-        Indicate(a, hpd);
+        /* The panel at home: VP0 and the HDMI output keep running through
+         * an unplug (nothing else wants VP0), so a monitor plugged in later
+         * must not be taken for the one the timing on the wire was set up
+         * for. Forget the timing: the next commit sets the mode in full. */
+        if (!hpd && H->PanelHome != 0 && H->WireKind == MW_WIRE_HDMI) {
+            Lock(&H->HwLock);
+            RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+            Unlock(&H->HwLock);
+        }
+        if (H->Hdx.On) {
+            H->Hdx.HdmiThere = hpd;
+            HdxUpdate(a);
+        } else {
+            H->Connected = hpd;
+            Indicate(a, hpd);
+        }
+        MwAudJackPoll(a);
     }
     MwLog(a, L"Hpd_Polls", H->Polls);
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* UsbcDpHotPlug: MwDpStart found no alt mode from the firmware (no screen
+ * at power-on), but the firmware follows the plug: report the DP child
+ * anyway, with nothing behind it (dp_calc.h MwDpWaitOk). DpFwCheck takes
+ * the screen when it comes. Trace: Dp_Wait. */
+static BOOLEAN DpWait(MW_ADAPTER *A, BOOLEAN HdmiThere)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    H->Dp.Waiting = MwDpWaitOk(H->Dp.HotPlug, H->Dsi, HdmiThere) != 0;
+    return H->Dp.Waiting;
 }
 
 /* From StartDevice, after the backlight is known (it says whether the
@@ -642,6 +934,7 @@ void MwHpdStart(MW_ADAPTER *A)
         return;
     }
     MwLog(A, L"Hpd_Powered", MwHdmiPowered(A));
+    MwHdmiPanelRegDump(A);
 
     /* The firmware's timing, as display.c reports it. */
     RtlZeroMemory(&H->FwTiming, sizeof(H->FwTiming));
@@ -651,10 +944,27 @@ void MwHpdStart(MW_ADAPTER *A)
     H->FwTiming.HTotal = (mwh_u16)A->TimingTotalW;
     H->FwTiming.VTotal = (mwh_u16)A->TimingTotalH;
     H->FwTiming.Fw = 1;
-    if (H->Dsi && A->Fb.Width == 800 && A->Fb.Height == 1280) {
-        TspiPanel(&H->Panel);
+    H->HavePanel = FALSE;
+    H->PanelPort = 2;
+    if (H->Dsi && KnownPanel(A, &H->Panel, &H->PanelPort))
         H->HavePanel = TRUE;
-    }
+    if (H->PanelPortSetting != 0)
+        H->PanelPort = H->PanelPortSetting;
+    /* The panel's home: VP0 as every firmware until December 2026 has it,
+     * or VP1 (VP2) through Esmart1 when the firmware lit it there, as
+     * Android has the Vita Pro's. Then that port is the "second port" for
+     * good, whatever KnownPanel and HdmiExtendPort say: the panel is
+     * neither moved nor restored, and VP0 is HDMI's or DisplayPort's. */
+    H->PanelHome = H->Dsi ? MwPanelHomeDetect(A, H->Vop) : 0;
+    H->Vp0Ready = FALSE;
+    if (H->PanelHome != 0)
+        H->PanelPort = H->PanelHome;
+    MwLog(A, L"Dual_Port", H->PanelPort);
+    /* dclk_vp0_src is the panel's only while the panel is on VP0. */
+    if (H->Dsi && H->HavePanel && A->Fb.Width == 1080 && A->Fb.Height == 1920 && H->PanelHome == 0)
+        MwHdmiPanelDclk(A, MwSetting(A, L"PanelDclkDiv", 0));
+    if (H->PanelHome != 0)
+        MwHdmiPanelLayerSel(A);
     H->Switch = H->Level >= 3 && H->ResVa != NULL && (!H->Dsi || H->HavePanel);
     H->Expose = H->Level >= 2 && (!H->Dsi || H->Switch);
     H->HdmiChild = H->Dsi ? 1 : 0;
@@ -663,30 +973,11 @@ void MwHpdStart(MW_ADAPTER *A)
     H->Wire = H->FwTiming;
     H->ActiveTarget = 0;
     /* HdmiExtend: two sources only where there are two outputs to give
-     * them, the panel's timing to put on VP2, and the driver's own mode
+     * them, the panel's timing to put on its second port (PanelPort, VP1
+     * or VP2), and the driver's own mode
      * sets. The panel starts where the firmware left it, on VP0. */
     H->Extend = H->ExtendSetting && H->Dsi && H->Switch && H->HavePanel && H->Children == 2;
-    /* UsbcDp: on an HDMI boot (not next to HdmiExtend, which has Esmart1
-     * on VP2 for the panel), DP as child 1 and VP1 as source 1, when the
-     * firmware entered the alt mode and the sink's DPCD answers. Two
-     * sources then, with the dual-source machinery HdmiExtend uses. */
-    H->Dp.On = FALSE;
-    if (H->Dp.Setting && !H->Dsi && H->Switch && !H->Extend && H->Dp.ResVa != NULL && MwDpStart(A)) {
-        H->Dp.On = TRUE;
-        H->Dp.Connected = MwDpSinkThere(A);
-        H->Children = 2;
-        H->Extend = TRUE;
-    }
-    MwLog(A, L"Dp_On", H->Dp.On);
-    MwLog(A, L"Dp_Connected", H->Dp.Connected);
-    H->PanelVp = H->Dsi ? MW_PANEL_VP0 : MW_PANEL_OFF;
-    RtlZeroMemory(&H->S2, sizeof(H->S2));
-    H->S2.Visible = TRUE;
-    H->S2.Target = MW_DUAL_NONE;
-    H->LastDualSup = 0xFFFFFFFFu;
-
-    /* The state at start: two readings 10 ms apart. An HDMI boot's output
-     * is connected whatever they say (the firmware lit it). */
+    /* HDMI's state at start: two readings 10 ms apart. */
     (void)MwHdmiReadHpd(A, &raw);
     {
         LARGE_INTEGER t;
@@ -694,10 +985,145 @@ void MwHpdStart(MW_ADAPTER *A)
         KeDelayExecutionThread(KernelMode, FALSE, &t);
     }
     hpd = MwHdmiReadHpd(A, &raw);
+    /* UsbcDp: on an HDMI boot (not next to HdmiExtend, which has Esmart1
+     * on VP2 for the panel), DP as child 1 and VP1 as source 1, when the
+     * firmware entered the alt mode and the sink's DPCD answers. Two
+     * sources then, with the dual-source machinery HdmiExtend uses. */
+    H->Dp.On = FALSE;
+    /* DP's port and clock. An HDMI boot: VP1 from VPLL, next to HDMI on
+     * VP0. A panel boot with the panel at home on VP1 or VP2: VP0 from a
+     * GPLL or CPLL divider, as Android has it. A panel boot with the
+     * panel on VP0: VP1 from VPLL, which only works while VPLL is not the
+     * panel's own clock (it is since the 140 MHz firmware of December 1,
+     * 2026: DP is not offered then, Dp_Off 5). */
+    H->Dp.Vp = (H->Dsi && H->PanelHome != 0) ? 0 : 1;
+    H->Dp.TolPpm = MwSetting(A, L"DpClockTolPpm", 5000);
+    if (H->Dp.TolPpm > 50000)
+        H->Dp.TolPpm = 50000;
+    H->Dp.GpllKhz = MwHdmiPllKhz(A, 0);
+    H->Dp.CpllKhz = MwHdmiPllKhz(A, 1);
+    /* TripleDisplay: the panel at home on VP1, a monitor on HDMI now, and
+     * the firmware's alt mode with a DP sink: three children (the panel 0,
+     * HDMI 1, DP 2) and three sources. HDMI keeps VP0, so DP is on VP2
+     * through Esmart2 with a GPLL or CPLL divider for its clock, and its
+     * modes are VP2's (1920x1080, 150 MHz). Decided here for the whole
+     * session, as the number of children is: without a monitor on HDMI at
+     * start the panel and DP are the two displays they are without the
+     * setting, DP on VP0. Trace: Tri_Why (dp_calc.h MwTriWhy; 7 no alt
+     * mode or no sink), Tri_On. */
+    H->Triple = FALSE;
+    H->Dp.Child = MW_DPX_DP;
+    H->Dp.LbDone = FALSE;
+    /* UsbcDpHotPlug: the firmware's hot-plug state, a few tries (a USB-C
+     * poll in progress answers busy). Its Generation now is the one the
+     * firmware's boot state (read by MwDpStart below) goes with. Trace:
+     * Dp_HotPlug, Dp_FwGen. */
+    H->Dp.HotPlug = FALSE;
+    H->Dp.Waiting = FALSE;
+    if (H->Dp.Setting && H->Dp.HotPlugSetting) {
+        MW_DP_FW_STATE fw;
+        for (ULONG i = 0; i < 5 && !H->Dp.HotPlug; i++) {
+            if (MwDpFwRead(A, &fw)) {
+                H->Dp.HotPlug = TRUE;
+                H->Dp.FwGen = fw.Generation;
+                MwLog(A, L"Dp_FwGen", fw.Generation | (ULONG)fw.Ready << 31);
+            } else {
+                LARGE_INTEGER t;
+                t.QuadPart = -200000;
+                KeDelayExecutionThread(KernelMode, FALSE, &t);
+            }
+        }
+        MwLog(A, L"Dp_HotPlug", H->Dp.HotPlug);
+    }
+    H->TriWhy = MwTriWhy(H->TripleSetting, H->Dp.Setting, H->Dsi && H->HavePanel && H->Switch, H->PanelHome,
+                         H->Dp.ResVa != NULL, hpd);
+    if (H->TriWhy == 0) {
+        H->Dp.Vp = MW_DP_TRI_VP;
+        if (MwDpStart(A)) {
+            H->Dp.On = TRUE;
+            H->Dp.Child = MW_TRI_DP;
+            H->Dp.Connected = MwDpSinkThere(A);
+            H->Children = 3;
+            H->Extend = TRUE;
+            H->Triple = TRUE;
+        } else {
+            H->TriWhy = 7;
+            H->Dp.Vp = 0;
+        }
+    }
+    if (H->TripleSetting) {
+        MwLog(A, L"Tri_Why", H->TriWhy);
+        MwLog(A, L"Tri_On", H->Triple);
+    }
+    if (H->Dp.Setting) {
+        MwLog(A, L"Dp_Vp", H->Dp.Vp);
+        MwLog(A, L"Dp_Gpll", H->Dp.GpllKhz);
+        MwLog(A, L"Dp_Cpll", H->Dp.CpllKhz);
+    }
+    if (H->Dp.Setting && !H->Dsi && H->Switch && !H->Extend && H->Dp.ResVa != NULL &&
+        (MwDpStart(A) || DpWait(A, hpd))) {
+        H->Dp.On = TRUE;
+        H->Dp.Connected = MwDpSinkThere(A);
+        H->Children = 2;
+        H->Extend = TRUE;
+    }
+    /* UsbcDp on a panel boot (a handheld on its own screen, nothing on
+     * HDMI): the panel stays child 0 on VP0 with the firmware's timing and
+     * framebuffer, DP is child 1 on VP1 with Esmart1, as next to HDMI.
+     * HDMI is not offered then (HdmiChild names no child, the HPD thread
+     * leaves its line alone): two sources, two targets. Not next to
+     * HdmiExtend, which wants Esmart1 and the second port for the panel.
+     * Trace: Dp_Panel. */
+    H->Dp.Panel = FALSE;
+    if (!H->Dp.On && H->Dp.Setting && H->Dsi && H->HavePanel && H->Switch && !H->ExtendSetting &&
+        H->Dp.ResVa != NULL && H->PanelHome == 0 && MwHdmiPanelOnVpll(A)) {
+        MwLog(A, L"Dp_Off", 5);                 /* VPLL is the panel's: no clock for DP on VP1 */
+    } else if (!H->Dp.On && H->Dp.Setting && H->Dsi && H->HavePanel && H->Switch && !H->ExtendSetting &&
+        H->Dp.ResVa != NULL && H->TriWhy != 7 &&
+        (MwDpStart(A) || DpWait(A, MwVp0ShareWaitHdmi(hpd, H->Hdx.Setting, H->PanelHome) != 0))) {
+        H->Dp.On = TRUE;
+        H->Dp.Panel = TRUE;
+        H->Dp.Connected = MwDpSinkThere(A);
+        H->HdmiChild = MW_DPX_NOCHILD;
+        H->Children = 2;
+        H->Extend = TRUE;
+    }
+    MwLog(A, L"Dp_Panel", H->Dp.Panel);
+    /* UsbcDpHdmi (vp0share_calc.h): with the panel at home, HDMI is child
+     * 2 next to the panel (0) and DisplayPort (1), still two sources; its
+     * HPD is polled, and HDMI and DisplayPort take turns on VP0. Trace:
+     * Hdx_Why (MwVp0ShareWhy), Hdx_On. */
+    H->Hdx.Why = MwVp0ShareWhy(H->Hdx.Setting, H->Dp.Panel, H->PanelHome);
+    H->Hdx.On = H->Hdx.Why == 0;
+    H->Hdx.HdmiThere = H->Hdx.DpThere = FALSE;
+    H->Hdx.Owner = MW_VSH_NONE;
+    H->Hdx.Held = 0;
+    if (H->Hdx.On) {
+        H->HdmiChild = MW_VSH_HDMI;
+        H->Children = MW_VSH_CHILDREN;
+    }
+    MwLog(A, L"Hdx_Why", H->Hdx.Why);
+    MwLog(A, L"Hdx_On", H->Hdx.On);
+    MwLog(A, L"Dp_Wait", H->Dp.Waiting);
+    MwLog(A, L"Dp_On", H->Dp.On);
+    MwLog(A, L"Dp_Connected", H->Dp.Connected);
+    H->PanelVp = H->Dsi ? (H->PanelHome != 0 ? MW_PANEL_VP2 : MW_PANEL_VP0) : MW_PANEL_OFF;
+    RtlZeroMemory(&H->S2, sizeof(H->S2));
+    H->S2.Visible = TRUE;
+    H->S2.Target = MW_DUAL_NONE;
+    RtlZeroMemory(&H->S3, sizeof(H->S3));
+    H->S3.Visible = TRUE;
+    H->S3.Target = MW_DUAL_NONE;
+    H->LastDualSup = H->LastTriSup = 0xFFFFFFFFu;
+
+    /* The state at start, as read above. An HDMI boot's output is
+     * connected whatever the readings say (the firmware lit it). */
     H->LastRaw = raw;
     H->Last = hpd;
     H->LastEdge = KeQueryInterruptTime();
     H->SeenHigh = hpd;
+    if (H->Dp.Panel && !H->Hdx.On)
+        hpd = FALSE;                            /* HDMI is not a child in this mode */
     H->Connected = H->Dsi ? hpd : TRUE;
     MwLog(A, L"Hpd_Raw", raw);
     MwLog(A, L"Hpd_State", hpd);
@@ -705,11 +1131,28 @@ void MwHpdStart(MW_ADAPTER *A)
         ReadEdid(A);
     else
         UpdateEdid(A, NULL, 0);
+    if (H->Hdx.On) {
+        /* Who has VP0 at start; nothing is indicated, QueryChildStatus
+         * answers from Connected and Dp.Connected. */
+        MW_VSH_STATE s;
+        H->Hdx.HdmiThere = hpd;
+        H->Hdx.DpThere = H->Dp.Connected;
+        MwVp0Share(MW_VSH_NONE, hpd, H->Dp.Connected, H->Hdx.Setting, &s);
+        H->Hdx.Owner = s.Owner;
+        H->Hdx.Held = s.Held;
+        H->Connected = s.ReportHdmi != 0;
+        H->Dp.Connected = s.ReportDp != 0;
+        MwLog(A, L"Hdx_Owner", s.Owner);
+        MwLog(A, L"Hdx_Held", s.Held);
+        MwLog(A, L"Dp_Connected", H->Dp.Connected);
+    }
     MwLog(A, L"Hpd_Dsi", H->Dsi);
     MwLog(A, L"Hpd_Expose", H->Expose);
     MwLog(A, L"Hpd_Switch", H->Switch);
     MwLog(A, L"Hpd_Children", H->Children);
     MwLog(A, L"Dual_On", H->Extend);
+    MwAudJackStart(A);
+    MwAudJackPoll(A);
 
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, HpdThread, A))) {
@@ -731,10 +1174,35 @@ void MwHpdStop(MW_ADAPTER *A)
     InterlockedExchange(&H->Stop, 1);
     KeSetEvent(&H->Wake, IO_NO_INCREMENT, FALSE);
     if (H->Thread != NULL) {
-        KeWaitForSingleObject(H->Thread, Executive, KernelMode, FALSE, NULL);
+        /* The thread must be gone before anything it uses is freed, so the
+         * wait has no end; every 5 s of it is logged (Hpd_StopWaitS), so a
+         * stop that hangs here says so in the registry. */
+        LARGE_INTEGER step;
+        ULONG waited = 0;
+        step.QuadPart = -50000000ll;
+        while (KeWaitForSingleObject(H->Thread, Executive, KernelMode, FALSE, &step) == STATUS_TIMEOUT) {
+            waited += 5;
+            MwLog(A, L"Hpd_StopWaitS", waited);
+        }
         ObDereferenceObject(H->Thread);
         H->Thread = NULL;
     }
+    /* DisplayPort as a second or third picture: its window reads this
+     * instance's own framebuffer, which the next instance has no page-table
+     * entry for. The audio driver is told the endpoint is unplugged while
+     * the stream still runs, then the stream, the port and the window go
+     * off (MwDpPark) and MwHpdDisplayStop frees the framebuffer. Not when
+     * DisplayPort shows source 0: that picture is handed back as it is. */
+    H->Dp.StopParked = FALSE;
+    if (H->Level >= 3 && H->Dp.On && H->Dp.Live && !H->Dp.OnRes0) {
+        MwAudJackDpUnplug(A);
+        Lock(&H->HwLock);
+        MwDpPark(A);
+        Unlock(&H->HwLock);
+        H->Dp.StopParked = TRUE;
+    }
+    MwLog(A, L"Dp_StopPark", H->Dp.StopParked);
+    MwAudJackStop(A);
     MwLog(A, L"Hpd_ModeSets", H->ModeSets);
     MwLog(A, L"Hpd_ModeSetFails", H->ModeSetFails);
     MwLog(A, L"Hpd_Restores", H->Restores);
@@ -758,11 +1226,12 @@ void MwHpdDisplayStop(MW_ADAPTER *A)
         MmUnmapIoSpace(H->FwFbVa, H->FwFbSize);
         H->FwFbVa = NULL;
     }
-    if (H->ResVa != NULL && !H->OnRes && !H->S2.OnRes && !A->ScanPaging) {
+    if (H->ResVa != NULL && !H->OnRes && !H->S2.OnRes && !H->S3.OnRes && !A->ScanPaging) {
         MmFreeContiguousMemorySpecifyCache(H->ResVa, H->ResBytes, MmWriteCombined);
         H->ResVa = NULL;
     }
-    if (H->Dp.ResVa != NULL && !H->Dp.OnRes0 && !H->S2.OnDpRes && !A->ScanPaging) {
+    if (H->Dp.ResVa != NULL && !H->Dp.OnRes0 && (H->Dp.StopParked || (!H->S2.OnDpRes && !H->S3.OnDpRes)) &&
+        !A->ScanPaging) {
         MmFreeContiguousMemorySpecifyCache(H->Dp.ResVa, H->Dp.ResBytes, MmWriteCombined);
         H->Dp.ResVa = NULL;
     }
@@ -783,7 +1252,7 @@ NTSTATUS MwHpdQueryChildRelations(MW_ADAPTER *A, PDXGK_CHILD_DESCRIPTOR C, ULONG
     RtlZeroMemory(C, (n + 1) * sizeof(DXGK_CHILD_DESCRIPTOR));
     for (ULONG i = 0; i < n; i++) {
         BOOLEAN panel = H->Dsi && i == 0;
-        BOOLEAN dp = H->Dp.On && i == MW_DPX_DP;
+        BOOLEAN dp = H->Dp.On && i == H->Dp.Child;
         C[i].ChildDeviceType = TypeVideoOutput;
         C[i].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
             panel ? D3DKMDT_VOT_INTERNAL : dp ? D3DKMDT_VOT_DISPLAYPORT_EXTERNAL : D3DKMDT_VOT_HDMI;
@@ -805,7 +1274,7 @@ NTSTATUS MwHpdQueryChildStatus(MW_ADAPTER *A, PDXGK_CHILD_STATUS S)
     InterlockedIncrement(&H->StatusCalls);
     switch (S->Type) {
     case StatusConnection:
-        if (H->Dp.On && S->ChildUid == MW_DPX_DP)
+        if (H->Dp.On && S->ChildUid == H->Dp.Child)
             S->HotPlug.Connected = H->Dp.Connected;
         else if (S->ChildUid == H->HdmiChild)
             S->HotPlug.Connected = H->Connected;
@@ -820,8 +1289,9 @@ NTSTATUS MwHpdQueryChildStatus(MW_ADAPTER *A, PDXGK_CHILD_STATUS S)
     }
 }
 
-/* The HDMI child's EDID: the one DDC returned, else (an HDMI boot) the
- * firmware's from the DSDT, as display.c serves it. */
+/* The HDMI child's EDID: the one DDC returned (as WinEdid when
+ * MwEdidForWindows changed it), else (an HDMI boot) the firmware's from
+ * the DSDT, as display.c serves it. */
 NTSTATUS MwHpdQueryDeviceDescriptor(MW_ADAPTER *A, ULONG ChildUid, PDXGK_DEVICE_DESCRIPTOR D)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -829,7 +1299,7 @@ NTSTATUS MwHpdQueryDeviceDescriptor(MW_ADAPTER *A, ULONG ChildUid, PDXGK_DEVICE_
     ULONG size = 0, off, len, n;
     NTSTATUS st = STATUS_SUCCESS;
 
-    if (H->Dp.On && ChildUid == MW_DPX_DP) {
+    if (H->Dp.On && ChildUid == H->Dp.Child) {
         /* DP's EDID, as dp.c read it over AUX. */
         Lock(&H->StateLock);
         e = H->Dp.Edid;
@@ -842,7 +1312,7 @@ NTSTATUS MwHpdQueryDeviceDescriptor(MW_ADAPTER *A, ULONG ChildUid, PDXGK_DEVICE_
     if (e != NULL) {
         ;                       /* DP's, taken above */
     } else if (H->EdidSize != 0) {
-        e = H->Edid;
+        e = H->WinEdidFix != 0 ? H->WinEdid : H->Edid;
         size = H->EdidSize;
     } else if (!H->Dsi && A->EdidSize != 0) {
         e = A->Edid;
@@ -879,7 +1349,7 @@ static ULONG TargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
         Out[0] = H->FwTiming;
         return 1;
     }
-    if (H->Dp.On && Target == MW_DPX_DP) {
+    if (H->Dp.On && Target == H->Dp.Child) {
         Lock(&H->StateLock);
         n = H->Dp.ModeCount;
         RtlCopyMemory(Out, H->Dp.Modes, n * sizeof(MW_TIMING));
@@ -1291,16 +1761,18 @@ static void UseFb(MW_ADAPTER *A, ULONG Res, UINT W, UINT H2)
     H->OnRes = Res == MW_FB_RES;
     H->Dp.OnRes0 = Res == MW_FB_DP;
     A->ScanShowing = FALSE;     /* the window is on A->Fb now */
+    A->WinAllocPrev = A->WinAlloc;
+    A->WinAlloc = NULL;
     KeMemoryBarrier();
     ExReleaseFastMutex(&A->CopyLock);
     InterlockedExchange(&H->FbSwitch, 0);
 }
 
-/* HdmiExtend: UseFb for source 1, the same way. */
-static void Bind2(MW_ADAPTER *A, ULONG Res, UINT W, UINT H2)
+/* HdmiExtend: UseFb for source 1, the same way (TripleDisplay: for
+ * source 2 too). */
+static void Bind2(MW_ADAPTER *A, MW_SRC2 *s, ULONG Res, UINT W, UINT H2)
 {
     MW_HDMI *H = &A->Hdmi;
-    MW_SRC2 *s = &H->S2;
 
     InterlockedExchange(&H->FbSwitch, 1);
     for (ULONG i = 0; i < 5000 && H->FbUsers != 0; i++)
@@ -1324,16 +1796,18 @@ static void Bind2(MW_ADAPTER *A, ULONG Res, UINT W, UINT H2)
     s->OnRes = Res == MW_FB_RES;
     s->OnDpRes = Res == MW_FB_DP;
     s->Showing = FALSE;
+    s->WinAllocPrev = s->WinAlloc;
+    s->WinAlloc = NULL;
     KeMemoryBarrier();
     ExReleaseFastMutex(&A->CopyLock);
     InterlockedExchange(&H->FbSwitch, 0);
 }
 
-/* The framebuffer of source Src (0 or 1). Source 0 is UseFb, as always. */
+/* The framebuffer of source Src (0, 1 or 2). Source 0 is UseFb, as always. */
 static void BindFb(MW_ADAPTER *A, ULONG Src, ULONG Res, UINT W, UINT H2)
 {
-    if (Src == 1)
-        Bind2(A, Res, W, H2);
+    if (Src != 0)
+        Bind2(A, MwSrcN(A, Src), Res, W, H2);
     else
         UseFb(A, Res, W, H2);
 }
@@ -1434,6 +1908,56 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
 /* Make VP0 drive Target at T. PASSIVE_LEVEL, from CommitVidPn. */
 static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN KeepPanel);
 
+/* HDMI's monitor, connected and no longer shown anything: its framebuffer
+ * black and Esmart0 on it, so that it does not keep the last picture. VP0
+ * and the HDMI output keep running. Only with the panel at home (VP0 is
+ * not needed for anything else). HwLock held, flips held off. */
+static void HdmiBlack(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    SIZE_T n = (SIZE_T)H->Wire.HDisplay * 4 * H->Wire.VDisplay;
+
+    if (H->PanelHome == 0 || H->ModeSets == 0 || H->ResVa == NULL || n == 0 || n > H->ResBytes)
+        return;
+    ExAcquireFastMutex(&A->CopyLock);
+    RtlZeroMemory(H->ResVa, n);
+    ExReleaseFastMutex(&A->CopyLock);
+    MwScanWinToFb(A, MW_ESMART_BASE(0) + MW_ESMART_YRGB_MST, MwCfgDone(0), H->ResPa.LowPart);
+}
+
+/* The one source back on a panel that is at home on VP1 or VP2: nothing
+ * is restored, because nothing was taken from the panel. Its port, its
+ * clock, MIPI0 and Esmart1 are as the firmware left them; source 0's
+ * window becomes the panel's again, on the firmware's framebuffer. Trace:
+ * Scan_Switch 1, Scan_Win0. */
+static NTSTATUS ApplyPanelHome(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DUAL_WIN win;
+
+    MwSingleWin(FALSE, H->PanelHome, &win);
+    Lock(&H->HwLock);
+    InterlockedExchange(&H->Busy, 1);
+    /* Esmart0 off any primary first (the primaries are the old mode's). */
+    MwScanWinToFb(A, A->Win0Mst, A->Win0Cfg, A->Fb.PhysicAddress.LowPart);
+    UseFb(A, FALSE, 0, 0);
+    HdmiBlack(A);
+    A->Win0Mst = win.Mst;
+    A->Win0Cfg = win.CfgDone;
+    MwScanWinToFb(A, win.Mst, win.CfgDone, A->Fb.PhysicAddress.LowPart);
+    H->WireKind = MW_WIRE_DSI;
+    H->Wire = H->FwTiming;
+    H->Restores++;
+    InterlockedExchange(&H->Busy, 0);
+    InterlockedExchange(&H->Hold, 0);
+    Unlock(&H->HwLock);
+    MwBacklightPower(A, TRUE);
+    Baseline(A);
+    MwLog(A, L"Scan_Win0", win.Esmart << 4 | win.Vp);
+    MwLog(A, L"Scan_Switch", 1);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS Apply(MW_ADAPTER *A, ULONG Target, const MW_TIMING *T)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -1442,6 +1966,8 @@ static NTSTATUS Apply(MW_ADAPTER *A, ULONG Target, const MW_TIMING *T)
     if (H->Dsi && Target == 0) {
         if (H->WireKind == MW_WIRE_DSI)
             return STATUS_SUCCESS;
+        if (H->PanelHome != 0)
+            return ApplyPanelHome(A);
         Lock(&H->HwLock);
         InterlockedExchange(&H->Busy, 1);
         st = MwHdmiDsiRestore(A, H->FwFb.PhysicAddress.LowPart, H->FwFb.Pitch);
@@ -1472,6 +1998,11 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     MW_TIMING prev;
     ULONG prevKind = 0;
     BOOLEAN prevRes = FALSE;
+    /* One source, the panel at home on VP1 or VP2, and the source is the
+     * panel's now: its window changes from the panel's (Esmart1) to HDMI's
+     * (Esmart0 on VP0) with this mode set, and back if the mode set fails. */
+    BOOLEAN fromHome = H->PanelHome != 0 && !H->Extend && Src == 0 && H->WireKind == MW_WIRE_DSI;
+    BOOLEAN backHome = FALSE;
 
     RtlZeroMemory(&prev, sizeof(prev));
     if (H->WireKind == MW_WIRE_HDMI && MwTimingEqual(&H->Wire, T))
@@ -1481,7 +2012,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     /* What is on the wire now, for a restore if this mode set fails. */
     prevKind = H->WireKind;
     prev = H->Wire;
-    prevRes = Src == 1 ? H->S2.OnRes : H->OnRes;
+    prevRes = Src != 0 ? MwSrcN(A, Src)->OnRes : H->OnRes;
     if (H->ResVa == NULL || (SIZE_T)T->HDisplay * 4 * T->VDisplay > H->ResBytes)
         return STATUS_GRAPHICS_INVALID_VIDPN;
     if (H->Dsi && !KeepPanel)
@@ -1494,11 +2025,24 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
     H->ModeSets++;
+    if (fromHome) {
+        /* The panel's window off any primary, onto the firmware's
+         * framebuffer, where it stays while the panel is dark. */
+        MwScanWinToFb(A, A->Win0Mst, A->Win0Cfg, H->FwFb.PhysicAddress.LowPart);
+        A->ScanShowing = FALSE;
+    }
     st = MwHdmiModeSet(A, T, H->ResPa.LowPart, (ULONG)T->HDisplay * 4);
     /* Once VP0 was touched the window is on our framebuffer, whatever the
      * outcome; STATUS_DEVICE_NOT_READY is a refusal before any write. */
-    if (st != STATUS_DEVICE_NOT_READY)
+    if (st != STATUS_DEVICE_NOT_READY) {
         BindFb(A, Src, TRUE, T->HDisplay, T->VDisplay);
+        if (fromHome) {
+            MW_DUAL_WIN win;
+            MwSingleWin(TRUE, H->PanelHome, &win);
+            A->Win0Mst = win.Mst;
+            A->Win0Cfg = win.CfgDone;
+        }
+    }
     if (NT_SUCCESS(st)) {
         H->WireKind = MW_WIRE_HDMI;
         H->Wire = *T;
@@ -1515,11 +2059,23 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
              * panel path is left as it was. */
             if (prevKind == MW_WIRE_HDMI)
                 Restore(A, &prev, prevRes, Src);
+            /* The panel at home was never touched: the source goes back
+             * to it, as it was before this commit, which fails. */
+            if (fromHome) {
+                MW_DUAL_WIN win;
+                MwSingleWin(FALSE, H->PanelHome, &win);
+                UseFb(A, FALSE, 0, 0);
+                A->Win0Mst = win.Mst;
+                A->Win0Cfg = win.CfgDone;
+                H->WireKind = MW_WIRE_DSI;
+                H->Wire = H->FwTiming;
+                backHome = TRUE;
+            }
         }
     }
     InterlockedExchange(&H->Busy, 0);
     Unlock(&H->HwLock);
-    if (st == STATUS_DEVICE_NOT_READY && H->Dsi && !KeepPanel)
+    if ((st == STATUS_DEVICE_NOT_READY || backHome) && H->Dsi && !KeepPanel)
         MwBacklightPower(A, TRUE);
     Baseline(A);
     MwLog(A, L"Scan_Switch", NT_SUCCESS(st) ? 2 : (ULONG)st);
@@ -1623,12 +2179,32 @@ NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg)
 
 NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg)
 {
+    const DXGK_MONITORSOURCEMODESET_INTERFACE *mi = Arg->pMonitorSourceModeSetInterface;
     MW_TIMING m[MW_HDMI_MODES];
     ULONG n = TargetModes(A, Arg->VideoPresentTargetId, m);
+    ULONG pre = 0, preMhz = 0, dup = 0, fail = 0, failSt = 0, added = 0;
+    const D3DKMDT_MONITOR_SOURCE_MODE *p = NULL, *next;
 
+    /* What Windows made of the EDID before ours: Hpd_MonPre = modes |
+     * the highest pixel rate among them in MHz << 16. */
+    if (NT_SUCCESS(mi->pfnAcquireFirstModeInfo(Arg->hMonitorSourceModeSet, &p))) {
+        while (p != NULL && pre < 1000) {
+            ULONG mhz = (ULONG)(p->VideoSignalInfo.PixelRate / 1000000);
+            pre++;
+            if (mhz > preMhz)
+                preMhz = mhz;
+            next = NULL;
+            if (!NT_SUCCESS(mi->pfnAcquireNextModeInfo(Arg->hMonitorSourceModeSet, p, &next)))
+                next = NULL;
+            mi->pfnReleaseModeInfo(Arg->hMonitorSourceModeSet, p);
+            p = next;
+        }
+        if (p != NULL)
+            mi->pfnReleaseModeInfo(Arg->hMonitorSourceModeSet, p);
+    }
     for (ULONG i = 0; i < n; i++) {
         D3DKMDT_MONITOR_SOURCE_MODE *mode;
-        NTSTATUS st = Arg->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(Arg->hMonitorSourceModeSet, &mode);
+        NTSTATUS st = mi->pfnCreateNewModeInfo(Arg->hMonitorSourceModeSet, &mode);
         if (!NT_SUCCESS(st))
             return st;
         Signal(A, &m[i], &mode->VideoSignalInfo);
@@ -1639,11 +2215,31 @@ NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITO
         mode->ColorCoeffDynamicRanges.FourthChannel = 0;
         mode->Origin = D3DKMDT_MCO_DRIVER;
         mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-        st = Arg->pMonitorSourceModeSetInterface->pfnAddMode(Arg->hMonitorSourceModeSet, mode);
-        if (!NT_SUCCESS(st))
-            Arg->pMonitorSourceModeSetInterface->pfnReleaseModeInfo(Arg->hMonitorSourceModeSet, mode);
+        st = mi->pfnAddMode(Arg->hMonitorSourceModeSet, mode);
+        if (NT_SUCCESS(st)) {
+            added++;
+            continue;
+        }
+        mi->pfnReleaseModeInfo(Arg->hMonitorSourceModeSet, mode);
+        if (st == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+            if (i < 32)
+                dup |= 1u << i;
+        } else {
+            if (i < 32)
+                fail |= 1u << i;
+            if (failSt == 0)
+                failSt = (ULONG)st;
+        }
     }
+    /* Hpd_MonAdd: added | list size << 16; Hpd_MonDup and Hpd_MonFail:
+     * list entries (bit i = Edid_M<i>) Windows already had from the EDID,
+     * and refused (Hpd_MonFailSt the first status). */
     MwLog(A, L"Hpd_MonitorModes", Arg->VideoPresentTargetId << 16 | n);
+    MwLog(A, L"Hpd_MonPre", pre | preMhz << 16);
+    MwLog(A, L"Hpd_MonAdd", added | n << 16);
+    MwLog(A, L"Hpd_MonDup", dup);
+    MwLog(A, L"Hpd_MonFail", fail);
+    MwLog(A, L"Hpd_MonFailSt", failSt);
     return STATUS_SUCCESS;
 }
 
@@ -1703,7 +2299,7 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     return 0;
 }
 
-/* Dual_IsSup (logged when it changes): paths | MwDualCheck's reason << 4 |
+/* Dual_IsSup (logged when it changes): paths | MwSrcCheck's reason << 4 |
  * the first path reason that failed << 8 | supported << 12 | source 0's
  * target << 16 | source 1's << 24 (0xFF: none). */
 static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DXGKARG_ISSUPPORTEDVIDPN *Arg)
@@ -1712,9 +2308,9 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
     D3DKMDT_HVIDPNTOPOLOGY topo;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *ti;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
-    MW_DUAL_PATH p[3];
-    mwh_u8 map[MW_DUAL_SOURCES];
-    ULONG paths = 0, reason = 0, dual;
+    MW_DUAL_PATH p[MW_SRC_MAX + 1];
+    mwh_u8 map[MW_SRC_MAX];
+    ULONG paths = 0, reason = 0, dual, sources = MwSrcCount(A);
     NTSTATUS st;
 
     st = V->pfnGetTopology(Arg->hDesiredVidPn, &topo, &ti);
@@ -1728,16 +2324,20 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
             p[paths].RotIdentity = RotIdentity(path->ContentTransformation.Rotation) ? 1 : 0;
         }
         paths++;
-        if (reason == 0 && path->VidPnSourceId < MW_DUAL_SOURCES && path->VidPnTargetId < H->Children)
+        if (reason == 0 && path->VidPnSourceId < sources && path->VidPnTargetId < H->Children)
             reason = DualPathReason(A, V, Arg->hDesiredVidPn, path);
         st = ti->pfnAcquireNextPathInfo(topo, path, &next);
         ti->pfnReleasePathInfo(topo, path);
         path = next;
     }
-    dual = MwDualCheck(p, min(paths, (ULONG)ARRAYSIZE(p)), H->Children);
+    dual = MwSrcCheck(p, min(paths, (ULONG)ARRAYSIZE(p)), H->Children, sources);
     if (paths > ARRAYSIZE(p))
         dual = MW_DUAL_TOO_MANY;
-    MwDualMap(p, dual == MW_DUAL_OK ? paths : 0, map);
+    MwSrcMap(p, dual == MW_DUAL_OK ? paths : 0, map, MW_SRC_MAX);
+    /* UsbcDpHdmi: HDMI and DisplayPort share VP0, never both at once
+     * (Dual_IsSup reason 6). */
+    if (dual == MW_DUAL_OK && H->Hdx.On)
+        dual = MwVp0ShareCheck(map, sources);
     Arg->IsVidPnSupported = dual == MW_DUAL_OK && reason == 0;
     /* By the single source's reasons: a topology refused counts as 1. */
     InterlockedIncrement(&H->SupBy[dual != MW_DUAL_OK ? 1 : reason]);
@@ -1747,6 +2347,11 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
     LogOnChange(A, L"Dual_IsSup", &H->LastDualSup,
                 (paths & 0xF) | (dual & 0xF) << 4 | (reason & 0xF) << 8 | (Arg->IsVidPnSupported ? 1u : 0) << 12 |
                     (ULONG)map[0] << 16 | (ULONG)map[1] << 24);
+    /* TripleDisplay: Tri_IsSup, source 2's target (0xFF: none) | supported
+     * << 8 | paths << 12. */
+    if (H->Triple)
+        LogOnChange(A, L"Tri_IsSup", &H->LastTriSup,
+                    (ULONG)map[2] | (Arg->IsVidPnSupported ? 1u : 0) << 8 | (paths & 0xF) << 12);
     return STATUS_SUCCESS;
 }
 
@@ -1760,9 +2365,14 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
     switch (Step) {
     case MW_DSTEP_BL_OFF:
         MwBacklightPower(A, FALSE);
+        /* At home the panel has no other "off": it stays on its port. */
+        if (H->PanelHome != 0)
+            H->PanelVp = MW_PANEL_OFF;
         break;
     case MW_DSTEP_BL_ON:
         MwBacklightPower(A, TRUE);
+        if (H->PanelHome != 0)
+            H->PanelVp = MW_PANEL_VP2;
         break;
     case MW_DSTEP_PARK:
         Lock(&H->HwLock);
@@ -1819,7 +2429,7 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
 static NTSTATUS DualSteps(MW_ADAPTER *A, ULONG Next, BOOLEAN HdmiOn, const MW_TIMING *Hdmi, ULONG HdmiSrc)
 {
     mwh_u8 steps[8];
-    ULONG n = MwDualSteps(A->Hdmi.PanelVp, Next, HdmiOn, steps);
+    ULONG n = MwDualStepsHome(A->Hdmi.PanelVp, Next, HdmiOn, A->Hdmi.PanelHome, steps);
     NTSTATUS st = STATUS_SUCCESS;
 
     MwLog(A, L"Dual_Steps", MwDualStepsPacked(steps, n));
@@ -1832,17 +2442,22 @@ static NTSTATUS DualSteps(MW_ADAPTER *A, ULONG Next, BOOLEAN HdmiOn, const MW_TI
  * driver's, the panel the firmware's. UsbcDp: DP its own; HDMI the
  * driver's, except while HDMI still has the firmware's mode at the
  * firmware's size on a source that has not left the firmware's
- * framebuffer (no HDMI mode set yet), which stays where it is. */
+ * framebuffer (no HDMI mode set yet), which stays where it is.
+ * TripleDisplay: the panel the firmware's, HDMI the driver's, DP its own. */
 static ULONG DualFbOf(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2)
 {
     MW_HDMI *H = &A->Hdmi;
 
     if (!H->Dp.On)
         return Target == MW_DUAL_HDMI ? MW_FB_RES : MW_FB_FW;
-    if (Target == MW_DPX_DP)
+    if (Target == H->Dp.Child)
         return MW_FB_DP;
+    if (H->Dp.Panel)                            /* the panel shows the firmware's, as it always does; */
+        return Target == H->HdmiChild ? MW_FB_RES : MW_FB_FW;  /* HDMI (UsbcDpHdmi) the driver's */
+    if (H->Triple)
+        return Target == MW_TRI_PANEL ? MW_FB_FW : MW_FB_RES;
     if (W == H->FwFb.Width && H2 == H->FwFb.Height && H->WireKind == MW_WIRE_HDMI && H->ModeSets == 0 &&
-        !(Src == 0 ? (H->OnRes || H->Dp.OnRes0) : (H->S2.OnRes || H->S2.OnDpRes)))
+        !(Src == 0 ? (H->OnRes || H->Dp.OnRes0) : (MwSrcN(A, Src)->OnRes || MwSrcN(A, Src)->OnDpRes)))
         return MW_FB_FW;
     return MW_FB_RES;
 }
@@ -1851,9 +2466,10 @@ static ULONG DualFbOf(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2)
 static BOOLEAN FbIs(MW_ADAPTER *A, ULONG Src, ULONG Fbk, UINT W, UINT H2)
 {
     MW_HDMI *H = &A->Hdmi;
-    BOOLEAN onRes = Src == 0 ? H->OnRes : H->S2.OnRes;
-    BOOLEAN onDp = Src == 0 ? H->Dp.OnRes0 : H->S2.OnDpRes;
-    UINT w = Src == 0 ? A->Fb.Width : H->S2.FbW, h = Src == 0 ? A->Fb.Height : H->S2.FbH;
+    const MW_SRC2 *s = MwSrcN(A, Src);
+    BOOLEAN onRes = Src == 0 ? H->OnRes : s->OnRes;
+    BOOLEAN onDp = Src == 0 ? H->Dp.OnRes0 : s->OnDpRes;
+    UINT w = Src == 0 ? A->Fb.Width : s->FbW, h = Src == 0 ? A->Fb.Height : s->FbH;
 
     if (Fbk == MW_FB_FW)
         return !onRes && !onDp;
@@ -1870,7 +2486,8 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
     MW_HDMI *H = &A->Hdmi;
     MW_DUAL_WIN win = { 0 };
     D3DKMDT_VIDEO_SIGNAL_INFO sig;
-    ULONG fbk = DualFbOf(A, Src, Target, W, H2);
+    MW_SRC2 *sn = MwSrcN(A, Src);               /* sources 1 and 2 */
+    ULONG fbk;
     BOOLEAN have;
 
     if (Target == MW_DUAL_NONE) {
@@ -1878,12 +2495,23 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
             A->PathActive = FALSE;
             A->CommitsNoPath++;
         } else {
-            H->S2.Active = FALSE;
-            H->S2.Target = MW_DUAL_NONE;
+            sn->Active = FALSE;
+            sn->Target = MW_DUAL_NONE;
+            /* UsbcDpHdmi: HDMI and DisplayPort have the same window
+             * (Esmart0), which the other source may get next; a source
+             * without a path keeps none. */
+            if (H->Hdx.On) {
+                sn->WinMst = 0;
+                sn->WinCfg = 0;
+            }
         }
         return;
     }
-    have = (H->Dp.On ? MwDpDualWin(Target, &win) : MwDualWin(Target, H->PanelVp, &win)) != 0;
+    fbk = DualFbOf(A, Src, Target, W, H2);
+    have = (H->Triple ? MwTriWin(Target, H->PanelHome, &win)
+            : H->Hdx.On ? MwVp0ShareWin(Target, H->PanelHome, &win)
+            : H->Dp.On ? MwDpDualWinVp(Target, H->Dp.Vp, H->Dp.Panel ? H->PanelHome : 0, &win)
+                       : MwDualWinPort(Target, H->PanelVp, H->PanelPort, &win)) != 0;
     RtlZeroMemory(&sig, sizeof(sig));
     Signal(A, T, &sig);
     /* Already so (the first commit after boot, with the panel where the
@@ -1896,7 +2524,7 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
             same = A->PathActive && H->ActiveTarget == Target && A->Win0Mst == (have ? mst : A->Win0Mst) &&
                    FbIs(A, 0, fbk, W, H2);
         else
-            same = H->S2.Active && H->S2.Target == Target && H->S2.WinMst == mst && FbIs(A, 1, fbk, W, H2);
+            same = sn->Active && sn->Target == Target && sn->WinMst == mst && FbIs(A, Src, fbk, W, H2);
         if (same) {
             if (Src == 0) {
                 H->RefNum = sig.VSyncFreq.Numerator;
@@ -1904,12 +2532,12 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
                 A->CommitsPinned++;
                 MwSetRotation(A, Deg, L"CommitRotation");
             } else {
-                H->S2.Width = W;
-                H->S2.Height = H2;
-                H->S2.RefNum = sig.VSyncFreq.Numerator;
-                H->S2.RefDen = sig.VSyncFreq.Denominator;
+                sn->Width = W;
+                sn->Height = H2;
+                sn->RefNum = sig.VSyncFreq.Numerator;
+                sn->RefDen = sig.VSyncFreq.Denominator;
             }
-            MwLog(A, Src == 0 ? L"Dual_Same0" : L"Dual_Same1", Target);
+            MwLog(A, Src == 0 ? L"Dual_Same0" : Src == 1 ? L"Dual_Same1" : L"Dual_Same2", Target);
             return;
         }
     }
@@ -1926,7 +2554,7 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
         H->RefNum = sig.VSyncFreq.Numerator;
         H->RefDen = sig.VSyncFreq.Denominator;
     } else {
-        MW_SRC2 *s = &H->S2;
+        MW_SRC2 *s = sn;
         s->WinMst = have ? win.Mst : 0;
         s->WinCfg = have ? win.CfgDone : 0;
         if (have)
@@ -1956,7 +2584,7 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
         MwSetRotation(A, Deg, L"CommitRotation");
         InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
     }
-    MwLog(A, Src == 0 ? L"Dual_Bind0" : L"Dual_Bind1",
+    MwLog(A, Src == 0 ? L"Dual_Bind0" : Src == 1 ? L"Dual_Bind1" : L"Dual_Bind2",
           Target << 28 | (have ? win.Esmart << 24 | win.Vp << 20 : 0xFu << 20) | (W & 0x3FF) << 10 | (H2 & 0x3FF));
 }
 
@@ -1987,9 +2615,13 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
 /* CommitVidPn with UsbcDp: targets HDMI (0, VP0) and DP (1, VP1), each
  * from either source, as HdmiExtend's DualCommit has them but without the
  * panel's steps: HDMI is set as the single display sets it (ApplyHdmi),
- * DP by ApplyDp, a DP target without a path is parked. Trace: Dp_Commits,
- * Dp_Commit (source 0's target << 24 | source 1's << 16), Dp_CommitStatus,
- * and DualBind's Dual_Bind0/1. */
+ * DP by ApplyDp, a DP target without a path is parked. On a panel boot
+ * target 0 is the panel, never mode set and lit while it has a path.
+ * TripleDisplay: three targets (the panel 0, HDMI 1 on VP0, DP 2 on VP2)
+ * from three sources, the same way; HDMI's monitor without a path is shown
+ * black (HdmiBlack). Trace: Dp_Commits, Dp_Commit (source 0's target << 24
+ * | source 1's << 16, and with three sources source 2's << 8),
+ * Dp_CommitStatus, and DualBind's Dual_Bind0/1/2. */
 static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -2000,12 +2632,12 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
         ULONG Src, Tgt;
         UINT W, H, Deg;
         MW_TIMING T;
-    } use[2];
-    MW_DUAL_PATH p[2];
+    } use[MW_SRC_MAX];
+    MW_DUAL_PATH p[MW_SRC_MAX];
     MW_TIMING m[MW_HDMI_MODES];
-    ULONG n = 0, hdmiSrc = 0;
+    ULONG n = 0, hdmiSrc = 0, sources = MwSrcCount(A);
     const MW_TIMING *hdmiT = NULL, *dpT = NULL;
-    BOOLEAN bad = FALSE;
+    BOOLEAN bad = FALSE, panelOn = FALSE;
     NTSTATUS st;
 
     MwLog(A, L"Dp_Commits", ++H->DualCommits);
@@ -2016,7 +2648,7 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
     while (st == STATUS_SUCCESS && path != NULL) {
         UINT w = 0, h = 0;
         if (PinnedSource(V, Arg->hFunctionalVidPn, path->VidPnSourceId, &w, &h)) {
-            if (n >= 2) {
+            if (n >= sources) {
                 bad = TRUE;
             } else {
                 ULONG k = TargetModes(A, path->VidPnTargetId, m);
@@ -2046,32 +2678,73 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
         ti->pfnReleasePathInfo(topo, path);
         path = next;
     }
-    if (bad || MwDualCheck(p, n, H->Children) != MW_DUAL_OK) {
+    if (bad || MwSrcCheck(p, n, H->Children, sources) != MW_DUAL_OK) {
         A->CommitsNotOurs++;
         H->DualFails++;
         MwLog(A, L"Dp_CommitStatus", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
+    /* Which output each path is: DP's child; on a panel boot child 0, the
+     * panel; anything else is HDMI (child 0 of an HDMI boot, child 1 with
+     * TripleDisplay). */
     for (ULONG i = 0; i < n; i++) {
-        if (use[i].Tgt == MW_DPX_HDMI) {
+        if (use[i].Tgt == H->Dp.Child) {
+            dpT = &use[i].T;
+        } else if (H->Dsi && use[i].Tgt == 0) {
+            panelOn = TRUE;
+        } else {
             hdmiT = &use[i].T;
             hdmiSrc = use[i].Src;
-        } else if (use[i].Tgt == MW_DPX_DP) {
-            dpT = &use[i].T;
         }
     }
     {
-        mwh_u8 map[MW_DUAL_SOURCES];
-        MwDualMap(p, n, map);
-        MwLog(A, L"Dp_Commit", (ULONG)map[0] << 24 | (ULONG)map[1] << 16);
+        mwh_u8 map[MW_SRC_MAX];
+        MwSrcMap(p, n, map, MW_SRC_MAX);
+        MwLog(A, L"Dp_Commit", (ULONG)map[0] << 24 | (ULONG)map[1] << 16 | (sources > 2 ? (ULONG)map[2] << 8 : 0));
     }
     if (n == 0) {
         MwHpdBlackEvent(A, 3);
-        DualBind(A, 0, MW_DUAL_NONE, 0, 0, NULL, 0);
-        DualBind(A, 1, MW_DUAL_NONE, 0, 0, NULL, 0);
+        for (ULONG s = 0; s < sources; s++)
+            DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
         MwLog(A, L"CommitNoPath", 0);
         return STATUS_SUCCESS;
     }
+    /* UsbcDpHdmi: VP0 from one of HDMI and DisplayPort to the other
+     * (vp0share_calc.h MwVp0Handover). Trace: Hdx_Handover (the bits),
+     * Hdx_Handovers. */
+    if (H->Hdx.On) {
+        ULONG act = MwVp0Handover(hdmiT != NULL, dpT != NULL, H->Dp.Live, H->WireKind == MW_WIRE_HDMI);
+        if (act & MW_VSH_REFUSE) {
+            A->CommitsNotOurs++;
+            H->DualFails++;
+            MwLog(A, L"Hdx_Handover", act);
+            MwLog(A, L"Dp_CommitStatus", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
+            return STATUS_GRAPHICS_INVALID_VIDPN;
+        }
+        if (act != 0) {
+            Lock(&H->HwLock);
+            InterlockedExchange(&H->Busy, 1);
+            if (act & MW_VSH_PARK_DP) {
+                /* The stream, DP0, VP0 and Esmart0 off; the HDMI mode set
+                 * writes VP0's overlay and Esmart0 again (hdmi.c
+                 * MwHdmiVp0Statics). */
+                MwDpPark(A);
+                H->Vp0Ready = FALSE;
+            }
+            if (act & MW_VSH_DROP_HDMI) {
+                /* dp.c's mode set puts VP0 in standby and HDMI0 off it. */
+                H->WireKind = 0;
+                RtlZeroMemory(&H->Wire, sizeof(H->Wire));
+            }
+            InterlockedExchange(&H->Busy, 0);
+            Unlock(&H->HwLock);
+            MwLog(A, L"Hdx_Handover", act);
+            MwLog(A, L"Hdx_Handovers", ++H->Hdx.Handovers);      /* commits are serialised */
+        }
+    }
+    /* The panel: never mode set, lit while it has a path. */
+    if (H->Dsi)
+        MwBacklightPower(A, panelOn);
     if (hdmiT != NULL) {
         st = ApplyHdmi(A, hdmiT, hdmiSrc, TRUE);
         if (!NT_SUCCESS(st)) {
@@ -2094,7 +2767,7 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
         InterlockedExchange(&H->Busy, 0);
         Unlock(&H->HwLock);
     }
-    for (ULONG s = 0; s < MW_DUAL_SOURCES; s++) {
+    for (ULONG s = 0; s < sources; s++) {
         ULONG i = 0;
         while (i < n && use[i].Src != s)
             i++;
@@ -2102,6 +2775,18 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
             DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
         else
             DualBind(A, s, use[i].Tgt, use[i].W, use[i].H, &use[i].T, use[i].Deg);
+    }
+    /* TripleDisplay, HDMI without a path: VP0 keeps driving the monitor,
+     * on a black framebuffer, as DualCommit leaves it with the panel at
+     * home. After the binds, so that no source is still drawing into it.
+     * UsbcDpHdmi the same, while VP0 is still HDMI's (Esmart0 is
+     * DisplayPort's window once its link runs). */
+    if ((H->Triple || (H->Hdx.On && !H->Dp.Live)) && hdmiT == NULL && H->WireKind == MW_WIRE_HDMI) {
+        Lock(&H->HwLock);
+        InterlockedExchange(&H->Busy, 1);
+        HdmiBlack(A);
+        InterlockedExchange(&H->Busy, 0);
+        Unlock(&H->HwLock);
     }
     Baseline(A);
     MwLog(A, L"Dp_CommitStatus", 0);
@@ -2188,7 +2873,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             hdmiSrc = use[i].Src;
         }
     }
-    after = MwDualPanelVpFor(panelOn, hdmiOn, before);
+    after = MwDualPanelVpForHome(panelOn, hdmiOn, before, H->PanelHome);
     {
         mwh_u8 map[MW_DUAL_SOURCES];
         MwDualMap(p, n, map);
@@ -2226,57 +2911,75 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         else
             DualBind(A, s, use[i].Tgt, use[i].W, use[i].H, &use[i].T, use[i].Deg);
     }
+    /* The panel at home and HDMI without a path: VP0 keeps driving the
+     * monitor, on a black framebuffer. After the binds, so that no source
+     * is still drawing into it. */
+    if (H->PanelHome != 0 && !hdmiOn && H->WireKind == MW_WIRE_HDMI) {
+        Lock(&H->HwLock);
+        InterlockedExchange(&H->Busy, 1);
+        HdmiBlack(A);
+        InterlockedExchange(&H->Busy, 0);
+        Unlock(&H->HwLock);
+    }
     Baseline(A);
     MwLog(A, L"Dual_CommitStatus", 0);
     MwLog(A, L"CommitStatus", 0);
     return STATUS_SUCCESS;
 }
 
-/* ---- source 1's flips, visibility and copies ---- */
+/* ---- source 1's flips, visibility and copies (and TripleDisplay's source 2's) ---- */
 
-/* SetVidPnSourceAddress for source 1: scanned out at once if it can be,
- * else left to the copy thread at the next vsync. Any IRQL. */
+/* SetVidPnSourceAddress for source 1 or 2: scanned out at once if it can
+ * be, else left to the copy thread at the next vsync. Any IRQL. */
 NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg)
 {
-    MW_SRC2 *s = &A->Hdmi.S2;
+    MW_SRC2 *s = MwSrcN(A, Arg->VidPnSourceId);
     MW_ALLOCATION *p = (MW_ALLOCATION *)Arg->hAllocation;
     LONG seq;
 
+    /* TripleDisplay: which source this primary is on (MW_ALLOCATION). */
+    if (p != NULL && A->Hdmi.Triple)
+        p->FlipSrc = (UCHAR)(Arg->VidPnSourceId + 1);
     s->ScanAddr = Arg->PrimaryAddress;
     s->ScanAlloc = p;
     s->Flips++;
+    if (p != NULL && !(p->Flags & MW_ALLOC_PRIMARY))
+        A->FlipsDirect++;       /* DirectFlip: DWM flipped an application's buffer */
     seq = InterlockedIncrement(&s->FlipSeq);
     if (!s->Visible) {
         s->Invisible++;
-    } else if (MwScan2Flip(A, p)) {
+        MwDfFlipNote(A, p, 9);
+    } else if (MwScan2Flip(A, s, p)) {
         s->ShownAddr = Arg->PrimaryAddress;
         InterlockedExchange(&s->ShownSeq, seq);
+        MwDfFlipNote(A, p, 0);
     } else {
         s->NotMapped++;
+        MwDfFlipNote(A, p, MwScan2Why(A, s, p) ? MwScan2Why(A, s, p) : 8);
     }
     return STATUS_SUCCESS;
 }
 
-/* SetVidPnSourceVisibility for source 1, as display.c does it for source
- * 0: invisible clears its framebuffer once and shows it; visible puts the
- * current primary back. PASSIVE_LEVEL. */
-NTSTATUS MwDualVisibility(MW_ADAPTER *A, BOOLEAN Visible)
+/* SetVidPnSourceVisibility for source 1 or 2, as display.c does it for
+ * source 0: invisible clears its framebuffer once and shows it; visible
+ * puts the current primary back. PASSIVE_LEVEL. */
+NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
 {
-    MW_SRC2 *s = &A->Hdmi.S2;
+    MW_SRC2 *s = MwSrcN(A, Src);
 
     s->Visible = Visible;
     if (!Visible) {
         if (MwHpdFbEnter(A)) {
             if (s->FbVa != NULL && !A->Hdmi.Hold)
                 RtlZeroMemory(s->FbVa, s->FbSize);
-            MwScan2ToFb(A);
+            MwScanSrcToFb(A, s);
             MwHpdFbLeave(A);
         }
         return STATUS_SUCCESS;
     }
     ExAcquireFastMutex(&A->CopyLock);
-    if (MwScan2Why(A, s->ScanAlloc) == 0)
-        (void)MwScan2Flip(A, s->ScanAlloc);
+    if (MwScan2Why(A, s, s->ScanAlloc) == 0)
+        (void)MwScan2Flip(A, s, s->ScanAlloc);
     else if (s->ScanAlloc != NULL)
         InterlockedExchange(&s->ShownSeq, s->FlipSeq - 1);
     ExReleaseFastMutex(&A->CopyLock);
@@ -2284,35 +2987,73 @@ NTSTATUS MwDualVisibility(MW_ADAPTER *A, BOOLEAN Visible)
 }
 
 /* Which source a primary is for, by its size (dual_calc.h MwDualSourceOf).
- * 0 without HdmiExtend. Any IRQL. */
+ * 0 without HdmiExtend. TripleDisplay: among sources of one size, the one
+ * it was last flipped on (MwSrcSourceOf). Any IRQL. */
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const MW_ALLOCATION *P)
 {
-    MW_DUAL_SRCSIZE s[MW_DUAL_SOURCES];
+    MW_DUAL_SRCSIZE s[MW_SRC_MAX];
+    ULONG n = MwSrcCount(A);
 
     if (!A->Hdmi.Extend || P == NULL)
         return 0;
     s[0].Active = A->PathActive;
     s[0].W = A->SrcWidth;
     s[0].H = A->SrcHeight;
-    s[1].Active = A->Hdmi.S2.Active;
-    s[1].W = A->Hdmi.S2.Width;
-    s[1].H = A->Hdmi.S2.Height;
-    return MwDualSourceOf(P->Width, P->Height, s);
+    for (ULONG i = 1; i < n; i++) {
+        const MW_SRC2 *sn = MwSrcN(A, i);
+        s[i].Active = sn->Active;
+        s[i].W = sn->Width;
+        s[i].H = sn->Height;
+    }
+    if (!A->Hdmi.Triple)
+        return MwDualSourceOf(P->Width, P->Height, s);
+    return MwSrcSourceOf(P->Width, P->Height, s, n, P->FlipSrc != 0 ? (unsigned)P->FlipSrc - 1 : MW_DUAL_NONE);
 }
 
-/* The copy thread's work for source 1 (command.c), CopyLock held: the
- * current primary scanned out if it can be now, else copied into source
- * 1's framebuffer and the window put on that; then the flip is shown. */
-void MwDualCopy(MW_ADAPTER *A)
+/* The copy thread's work for source 1 or 2 (command.c), CopyLock held: the
+ * current primary scanned out if it can be now, else copied into the
+ * source's framebuffer and the window put on that; then the flip is shown. */
+void MwDualCopy(MW_ADAPTER *A, MW_SRC2 *s)
 {
-    MW_SRC2 *s = &A->Hdmi.S2;
     LONG seq = s->FlipSeq;
     MW_ALLOCATION *p = s->ScanAlloc;
     PHYSICAL_ADDRESS addr = s->ScanAddr;
 
-    if (MwScan2Why(A, p) == 0) {
+    /* DirectFlip: an application's buffer is entered and shown if it can
+     * be (scanout.c MwDfShow); if not, it is copied at most once per
+     * DirectFlipCopyMs and the flips between are done as they are. */
+    if (MwDfSurface(A, p) || (p != NULL && !(p->Flags & MW_ALLOC_PRIMARY) && A->DirectFlip)) {
+        ULONG64 now = KeQueryInterruptTime();
+        MwScanLateMap(A, p);
+        if (MwDfShow(A, s, p, seq)) {
+            /* shown, or a later flip came */
+        } else if (!MwDfCopyDue(now, A->DfCopyTick, A->DfCopyMs) || p->Mdl == NULL || !s->Visible ||
+                   s->FbVa == NULL || A->Hdmi.Hold || A->Stopping) {
+            A->DfCopyDrops++;
+        } else {
+            PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(p->Mdl, NormalPagePriority | MdlMappingNoExecute);
+            ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
+            ULONG h = min(p->Height ? p->Height : s->FbH, s->FbH);
+            ULONG pitch = p->Pitch ? p->Pitch : w * 4;
+            if (src != NULL && pitch >= w * 4 && (SIZE_T)pitch * h <= p->Size) {
+                src += (SIZE_T)p->MdlPage << PAGE_SHIFT;
+                for (ULONG y = 0; y < h; y++)
+                    RtlCopyMemory(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+                s->Copies++;
+                A->DfCopies++;
+                A->DfCopyTick = KeQueryInterruptTime();
+                MwScanSrcToFb(A, s);
+            } else {
+                s->CopySkips++;
+            }
+        }
+        s->ShownAddr = addr;
+        InterlockedExchange(&s->ShownSeq, seq);
+        return;
+    }
+    if (MwScan2Why(A, s, p) == 0) {
         if (!s->Showing)
-            (void)MwScan2Flip(A, p);
+            (void)MwScan2Flip(A, s, p);
     } else if (p != NULL && p->Mdl != NULL && s->Visible && s->FbVa != NULL && !A->Hdmi.Hold && !A->Stopping) {
         PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(p->Mdl, NormalPagePriority | MdlMappingNoExecute);
         if (src != NULL) {
@@ -2327,7 +3068,7 @@ void MwDualCopy(MW_ADAPTER *A)
             } else {
                 s->CopySkips++;
             }
-            MwScan2ToFb(A);
+            MwScanSrcToFb(A, s);
         } else {
             s->CopySkips++;
         }
@@ -2339,24 +3080,39 @@ void MwDualCopy(MW_ADAPTER *A)
 }
 
 /* Per2_*, with Per_*: source 1's counters since start. Active | Visible
- * << 1 | Showing << 2 in Per2_State; Per2_Fb W << 16 | H; Per2_Target. */
+ * << 1 | Showing << 2 in Per2_State; Per2_Fb W << 16 | H; Per2_Target.
+ * TripleDisplay: Per3_* for source 2, the same values. */
 static void DualSnapshot(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
-    const MW_SRC2 *s = &H->S2;
+    static PCWSTR const names[] = {
+        L"Flips", L"Scanned", L"Copied", L"CopySkips", L"NotMapped", L"Invisible", L"Vsyncs", L"ToFbs", L"Blts",
+        L"Target", L"State", L"Fb" };
 
-    MwLog(A, L"Per2_Flips", s->Flips);
-    MwLog(A, L"Per2_Scanned", s->ScanFlips);
-    MwLog(A, L"Per2_Copied", s->Copies);
-    MwLog(A, L"Per2_CopySkips", s->CopySkips);
-    MwLog(A, L"Per2_NotMapped", s->NotMapped);
-    MwLog(A, L"Per2_Invisible", s->Invisible);
-    MwLog(A, L"Per2_Vsyncs", s->Vsyncs);
-    MwLog(A, L"Per2_ToFbs", s->ToFbs);
-    MwLog(A, L"Per2_Blts", s->Blts);
-    MwLog(A, L"Per2_Target", s->Target);
-    MwLog(A, L"Per2_State", (s->Active ? 1u : 0) | (s->Visible ? 2u : 0) | (s->Showing ? 4u : 0));
-    MwLog(A, L"Per2_Fb", s->FbW << 16 | (s->FbH & 0xFFFF));
+    for (ULONG src = 1; src < MwSrcCount(A); src++) {
+        const MW_SRC2 *s = MwSrcN(A, src);
+        ULONG v[ARRAYSIZE(names)], k = 0;
+
+        v[k++] = s->Flips;
+        v[k++] = s->ScanFlips;
+        v[k++] = s->Copies;
+        v[k++] = s->CopySkips;
+        v[k++] = s->NotMapped;
+        v[k++] = s->Invisible;
+        v[k++] = s->Vsyncs;
+        v[k++] = s->ToFbs;
+        v[k++] = s->Blts;
+        v[k++] = s->Target;
+        v[k++] = (s->Active ? 1u : 0) | (s->Visible ? 2u : 0) | (s->Showing ? 4u : 0);
+        v[k++] = s->FbW << 16 | (s->FbH & 0xFFFF);
+        for (ULONG i = 0; i < k; i++) {
+            WCHAR buf[32];
+            UNICODE_STRING us;
+            RtlInitEmptyUnicodeString(&us, buf, sizeof(buf));
+            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"Per%u_%ws", src + 1, names[i])))
+                MwLog(A, buf, v[i]);
+        }
+    }
     MwLog(A, L"Per2_PanelVp", H->PanelVp);
     MwLog(A, L"Per2_Src0Target", A->PathActive ? H->ActiveTarget : 0xFFu);
 }

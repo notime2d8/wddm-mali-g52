@@ -35,7 +35,8 @@
 #define MW2_RESULT_NO_KEY       4   /* no service key path: 1.3 */
 #define MW2_RESULT_ARM_FAILED   5   /* the arming could not be written and read back: 1.3 */
 #define MW2_RESULT_STAYED_BACK  6   /* the default fell back earlier with this build: 1.3 until
-                                     * the package changes or wddm-probe resets it */
+                                     * a retry confirms, the package changes or wddm-probe
+                                     * resets it */
 
 typedef struct {
     unsigned Want;          /* Parameters\WddmProbe (0 = none: the default) */
@@ -51,6 +52,10 @@ typedef struct {
      * WddmProbeSoftMisses). Only read when Armed says it never confirmed. */
     unsigned Stage;
     unsigned HardMisses, SoftMisses;
+    /* After a fallback of the default: the boots at 1.3 since it or since
+     * the last retry (Parameters\WddmProbeBackBoots) and the retries of 2.x
+     * that failed (WddmProbeRetries). */
+    unsigned BackBoots, Retries;
 } MW2_BOOT_IN;
 
 typedef struct {
@@ -65,6 +70,13 @@ typedef struct {
     unsigned Class;
     unsigned HardMisses, SoftMisses;
     unsigned Reason;
+    /* The values to write back (WddmProbeBackBoots, WddmProbeRetries). With
+     * Retry, this boot retries the default after a fallback: armed as any
+     * 2.x boot, and its confirm deletes the fallback (WddmProbeFellBack*,
+     * WddmProbeBackBoots, WddmProbeRetries). With RetryFailed, the last boot
+     * was such a retry and never confirmed: WddmProbeArmed = 0, 1.3. */
+    unsigned BackBoots, Retries;
+    unsigned Retry, RetryFailed;
 } MW2_BOOT_OUT;
 
 /* How far an armed 2.x boot got (version.c writes WddmProbeStage, flushed,
@@ -98,6 +110,22 @@ typedef struct {
 #define MW2_HARD_LIMIT          2u
 #define MW2_MISS_LIMIT          3u
 
+/* After a fallback of the default the driver does not stay at 1.3 for good
+ * (2026-12-10: one dwm crash in a test feature left a good build at 1.3,
+ * where video is black): after MW2_RETRY_AFTER boots at 1.3 it tries 2.x
+ * once more, one-shot. A retry that confirms ends the fallback; one that
+ * does not is back at 1.3 on the next boot, and the wait doubles (3, 6,
+ * 12 boots). After MW2_RETRY_LIMIT failed retries the build stays at 1.3,
+ * as before, so a 2.x that is really broken costs this many blank boots
+ * per build at most: the fallback's own (MW2_HARD_LIMIT) and one a retry. */
+#define MW2_RETRY_AFTER         3u
+#define MW2_RETRY_LIMIT         3u
+
+static __inline unsigned Mw2RetryWait(unsigned Retries)
+{
+    return MW2_RETRY_AFTER << (Retries < MW2_RETRY_LIMIT ? Retries : MW2_RETRY_LIMIT);
+}
+
 static __inline unsigned Mw2ClassOf(unsigned Stage)
 {
     if (Stage == MW2_STAGE_TDR_STORM)
@@ -125,9 +153,11 @@ static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
  * is a failure, one that showed frames and then stopped is only
  * unconfirmed. It falls back after MW2_HARD_LIMIT failures in a row or
  * MW2_MISS_LIMIT unconfirmed boots of any kind in a row; a confirmed boot
- * clears both counts. The fallback is sticky per build as before: a new
- * package (another MW_BUILD) tries it once more; `wddm-probe set` and
- * `wddm-probe default` clear it. */
+ * clears both counts. The fallback holds per build: a new package
+ * (another MW_BUILD) tries it once more; `wddm-probe set` and `wddm-probe
+ * default` clear it; and from 2026-12-10 the default retries 2.x on its own
+ * after Mw2RetryWait boots at 1.3, one-shot, at most MW2_RETRY_LIMIT times
+ * (above). */
 static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
 {
     unsigned want = Mw2Wanted(In->Want, In->Default);
@@ -140,6 +170,10 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
     Out->HardMisses = In->HardMisses;
     Out->SoftMisses = In->SoftMisses;
     Out->Reason = MW2_REASON_NONE;
+    Out->BackBoots = In->BackBoots;
+    Out->Retries = In->Retries;
+    Out->Retry = 0;
+    Out->RetryFailed = 0;
     if (want == 0 || want == MW2_WDDM_1_3)
         return;
     if (!In->Known) {
@@ -148,6 +182,25 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
     }
     if (In->Want == 0 && In->FellBack == want && In->FellBackBuild == In->Build && !In->Keep) {
         Out->Result = MW2_RESULT_STAYED_BACK;
+        if (In->Armed == want) {
+            /* A retry that never confirmed, whatever its stage: 1.3 again,
+             * this boot the first of the longer wait. */
+            Out->Class = Mw2ClassOf(In->Stage);
+            Out->RetryFailed = 1;
+            Out->Retries = In->Retries + 1;
+            Out->BackBoots = 1;
+            return;
+        }
+        if (In->Retries >= MW2_RETRY_LIMIT)
+            return;                 /* no retries left for this build */
+        if (In->BackBoots < Mw2RetryWait(In->Retries)) {
+            Out->BackBoots = In->BackBoots + 1;
+            return;
+        }
+        Out->Result = MW2_RESULT_ACTIVE;
+        Out->Arm = 1;
+        Out->Retry = 1;
+        Out->BackBoots = 0;
         return;
     }
     if (In->Armed == want && !In->Keep) {
@@ -157,6 +210,8 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
             Out->FallBack = 1;
             Out->Reason = MW2_REASON_PROBE;
             Out->HardMisses = Out->SoftMisses = 0;
+            Out->BackBoots = 1;
+            Out->Retries = 0;
             return;
         }
         if (Out->Class == MW2_CLASS_UNCONFIRMED) {
@@ -171,6 +226,8 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
                           (Out->Class == MW2_CLASS_TDR_STORM ? MW2_REASON_TDR_STORM : MW2_REASON_NO_PRESENT) :
                           MW2_REASON_UNCONFIRMED;
             Out->HardMisses = Out->SoftMisses = 0;
+            Out->BackBoots = 1;     /* this boot is the first at 1.3 */
+            Out->Retries = 0;
             return;
         }
         /* Not enough to fall back: 2.x once more, armed again. */

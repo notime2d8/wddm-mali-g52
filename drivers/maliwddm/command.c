@@ -6,6 +6,15 @@
  * at a time. When a submission's last chain finishes, its fence is reported
  * DMA_COMPLETED.
  *
+ * Two job slots (setting JobSlotOverlap, slots_calc.h, docs/PERF.md "Two
+ * job slots"): while the head submission's last chain, a fragment chain,
+ * runs on slot 0, the next submission's next chain may start on slot 1 if
+ * the UMD marked it independent (MW_CMD_FLAG_OVERLAP), or with setting 2
+ * if it comes from another device. That chain is the "overlap chain"
+ * (OvRunning and the Ov fields); when the head completes it becomes the
+ * head's running chain (PromoteOv). A submission's own chains still run
+ * one after another, and fences still complete in submission order.
+ *
  * The queue is shared with the ISR, so every change to it happens at the
  * device's interrupt level: inside DxgkCbSynchronizeExecution or the ISR.
  * Whether dxgkrnl connects the Mali's interrupts on this ACPI device is not
@@ -33,12 +42,16 @@
  * (kbase_gpu_complete_hw).
  */
 #include "maliwddm.h"
+#include "timestamp.h"
 #include "wddm2.h"
 #include "vsync_calc.h"
 
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
-#define MW_LIST_SIZE            256     /* Panfrost submits reference many BOs */
+/* 2048 since 7.11.46. 256 was passed by Unigine Heaven's first scene
+ * (December 1, 2026): the UMD's submit failed with E2BIG and DXVK saw
+ * VK_ERROR_DEVICE_LOST. The UMD lists every live buffer of the device. */
+#define MW_LIST_SIZE            2048
 #define MW_JOB_TIMEOUT_MS       2000
 #define MW_POLL_MS              1       /* the default of the setting PollMs */
 #define MW_POLL_MAX_MS          50
@@ -70,6 +83,14 @@ void MwCommandSettings(MW_ADAPTER *A)
     /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
      * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
     A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
+    /* JobSlotOverlap (default 1, slots_calc.h): 0 one chain at a time as
+     * before 7.11.47.2774; 1 a chain the UMD marked may start beside an
+     * earlier submission's fragment chain; 2 also an unmarked one of
+     * another device (tests). Shape 1 (GpuMmu) runs one address space at a
+     * time, so there 2 is 1 and both chains are of one process. */
+    A->SlotOverlap = MwOverlapMode(MwSetting(A, L"JobSlotOverlap", MW_OVERLAP_DEFAULT));
+    if (MwGpuMmu() && A->SlotOverlap > MW_OVERLAP_MARKED)
+        A->SlotOverlap = MW_OVERLAP_MARKED;
     A->SliceRead = TRUE;
 }
 
@@ -97,15 +118,18 @@ static void Sample(const MW_ADAPTER *A, ULONG64 D, ULONG64 *Count, ULONG64 *Sum,
     Hist[Bucket(A, D)]++;
 }
 
-/* The running chain has been collected: Flags are MW_PERF_JOB_* and the
- * slot's status. Interrupt level, before the queue moves on. */
-static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
+/* A chain has been collected: the one on Slot, started at StartTick, of
+ * submission s. Flags are MW_PERF_JOB_* and the slot's status. Interrupt
+ * level, before the queue moves on: Running and OvRunning still count it. */
+static void ChainEnded(MW_ADAPTER *A, ULONG Slot, ULONG64 StartTick, const MW_SUBMISSION *s, ULONG Flags,
+                       BOOLEAN ByPoll)
 {
-    ULONG64 now = MwTick(), d = now - A->JobStartTick;
-    const MW_SUBMISSION *s = &A->Queue[A->QHead];
+    ULONG64 now = MwTick(), d = now - StartTick;
+    ULONG running = (A->Running ? 1u : 0u) + (A->OvRunning ? 1u : 0u);
 
+    MwBusyCredit(&A->Busy, running, now);
     A->LastChainEndTick = now;
-    ULONG slot = A->RunningSlot & 1;
+    ULONG slot = Slot & 1;
     MW_PERF_JOB *r = &A->Ring[A->RingNext % MW_PERF_RING];
 
     A->SlotJobs[slot]++;
@@ -117,14 +141,30 @@ static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
     r->SlotFlags = (slot << 16) | Flags | (ByPoll ? MW_PERF_JOB_BY_POLL : 0) |
                    (s->Next > 1 ? MW_PERF_JOB_SECOND : 0);
     r->SubmitTick = s->SubmitTick;
-    r->StartTick = A->JobStartTick;
+    r->StartTick = StartTick;
     r->EndTick = now;
     A->RingNext++;
-    A->LastJobEndTick = now;
+    /* The GPU is idle after this one (always, one chain at a time): a
+     * bubble may follow. */
+    if (running <= 1)
+        A->LastJobEndTick = now;
     if (ByPoll)
         A->ReapPoll++;
     else
         A->ReapIsr++;
+}
+
+/* The head's running chain has been collected. */
+static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
+{
+    ChainEnded(A, A->RunningSlot, A->JobStartTick, &A->Queue[A->QHead],
+               Flags | (A->RunningOverlap ? MW_PERF_JOB_OVERLAP : 0), ByPoll);
+}
+
+/* The submission after the head (the overlap chain's). */
+static MW_SUBMISSION *SecondSub(MW_ADAPTER *A)
+{
+    return &A->Queue[(A->QHead + 1) % MW_QUEUE_DEPTH];
 }
 
 /* ---- devices and contexts ---- */
@@ -137,6 +177,8 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
     if (dev == NULL)
         return STATUS_NO_MEMORY;
     dev->Adapter = (MW_ADAPTER *)hAdapter;
+    if (MwGpuMmu())
+        dev->Process = (MW_PROCESS *)Arg->hKmdProcess;
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -156,10 +198,47 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
     if (ctx == NULL)
         return STATUS_NO_MEMORY;
     ctx->Device = (MW_DEVICE *)hDevice;
+    if (MwGpuMmu() && Arg->Flags.VirtualAddressing) {
+        const MW_VCONTEXT_CREATE *create = Arg->pPrivateDriverData;
+        /* System and GDI contexts are dxgkrnl's and win32k's own: they come
+         * with no private data and only ever present (kernel-built
+         * buffers, MwSubmitCommandVirtual). Refusing the GDI context left
+         * the session without a display mode (WinDisc 1024x768, the panel
+         * dark; Vita 2026-12-14). */
+        if (!Arg->Flags.SystemContext && !Arg->Flags.GdiContext &&
+            (ctx->Device->Process == NULL || create == NULL ||
+             Arg->PrivateDriverDataSize != sizeof(*create) ||
+             create->Magic != MW_VCONTEXT_MAGIC || create->AbiVersion != MW_ABI_VERSION)) {
+            ctx->Device->Adapter->VirtualRefused++;
+            ctx->Device->Adapter->VirtualRefusedFlags = Arg->Flags.Value;
+            MwBc("CreateContext refused (virtual, no MW_VCONTEXT_CREATE): node %u flags 0x%08x, %u bytes",
+                 Arg->NodeOrdinal, Arg->Flags.Value, Arg->PrivateDriverDataSize);
+            ExFreePoolWithTag(ctx, MW_TAG);
+            return STATUS_NOT_SUPPORTED;
+        }
+        ctx->Virtual = TRUE;
+    } else if (MwGpuMmu() && MwWddm2VirtualOnly != 0 && !Arg->Flags.SystemContext && !Arg->Flags.GdiContext) {
+        /* Wddm2VirtualOnly (default 0): a physical-mode user driver, every
+         * job of which would fault, fails here instead (docs/SETTINGS.md). */
+        ctx->Device->Adapter->PhysicalRefused++;
+        MwBc("CreateContext refused (physical, shape 1): node %u flags 0x%08x", Arg->NodeOrdinal, Arg->Flags.Value);
+        ExFreePoolWithTag(ctx, MW_TAG);
+        return STATUS_NOT_SUPPORTED;
+    }
     MwBc("CreateContext: node %u engine %u flags 0x%08x", Arg->NodeOrdinal, Arg->EngineAffinity, Arg->Flags.Value);
     Arg->hContext = ctx;
     Arg->ContextInfo.DmaBufferSize = MW_DMA_BUFFER_SIZE;
     Arg->ContextInfo.DmaBufferSegmentSet = 0;           /* system memory, as viogpu3d */
+    /* A virtual context: dxgmms2 maps the DMA buffers of kernel-built
+     * work (win32k's GDI context; D3DKMTPresent of any context that
+     * presents to the screen itself, whose pool is made at its first such
+     * present) into the GPU address space, for which they must be
+     * allocations of a segment. From system memory
+     * VIDMM_DMA_POOL::CreateDmaBuffer follows the missing allocation:
+     * bugcheck 0x3B in dxgmms2 (22631, Vita 2026-12-14, from the crash
+     * notes of the GDI context and of Heaven's first Direct3D present). */
+    if (ctx->Virtual)
+        Arg->ContextInfo.DmaBufferSegmentSet = 1u << (MW_SEGMENT_ID - 1);
     Arg->ContextInfo.DmaBufferPrivateDataSize = sizeof(MW_DMA_PRIVATE);
     Arg->ContextInfo.AllocationListSize = MW_LIST_SIZE;
     Arg->ContextInfo.PatchLocationListSize = MW_LIST_SIZE;
@@ -215,7 +294,9 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     __try {
         for (ULONG i = 0; i < count; i++) {
             MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
-            if (c.Type != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
+            /* MW_CMD_FLAG_OVERLAP is taken whatever JobSlotOverlap says
+             * (slots_calc.h); without the setting it changes nothing. */
+            if (!MwCmdValid(c.Type, c.Slot, c.Jc))
                 return STATUS_INVALID_PARAMETER;
             priv->Commands[i] = c;
         }
@@ -252,15 +333,66 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
  * what to do in the DMA buffer's private data and patches both allocations
  * so that VidMm makes them resident, which is when their pages are known.
  * Flips are not handled yet. */
+static MW_ALLOCATION *LiveOrNull(MW_ADAPTER *A, HANDLE h)
+{
+    KIRQL irql;
+    MW_ALLOCATION *found = NULL;
+
+    if (h == NULL)
+        return NULL;
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink)
+        if ((HANDLE)CONTAINING_RECORD(e, MW_ALLOCATION, Live) == h) {
+            found = (MW_ALLOCATION *)h;
+            break;
+        }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    return found;
+}
+
 NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
 {
     MW_CONTEXT *ctx = (MW_CONTEXT *)hContext;
     MW_ADAPTER *a = ctx->Device->Adapter;
     MW_DMA_PRIVATE *priv = (MW_DMA_PRIVATE *)Arg->pDmaBufferPrivateData;
+    MW_ALLOCATION *src = NULL, *dst = NULL;
 
+    /* With GPU virtual addresses the union can hold
+     * DXGK_PRESENTALLOCATIONINFO (the sources, then the destinations, no
+     * fixed slots, no patch list), counted by NumSrcAllocations and
+     * NumDstAllocations. 22631 leaves both counts 0 for the blt presents of
+     * a virtual context and keeps the fixed slots (0 empty, 1 the source,
+     * 2 the destination) in entries of that 32-byte type: read by the
+     * counts those presents had no source and were dropped, a Direct3D
+     * window stayed black (Heaven, Vita 2026-12-14). */
+    if (MwGpuMmu() && (Arg->NumSrcAllocations != 0 || Arg->NumDstAllocations != 0)) {
+        if (Arg->pAllocationInfo != NULL && Arg->NumSrcAllocations != 0)
+            src = (MW_ALLOCATION *)Arg->pAllocationInfo[0].hDeviceSpecificAllocation;
+        if (Arg->pAllocationInfo != NULL && Arg->NumDstAllocations != 0)
+            dst = (MW_ALLOCATION *)Arg->pAllocationInfo[Arg->NumSrcAllocations].hDeviceSpecificAllocation;
+    } else if (MwGpuMmu()) {
+        /* Not trusted: only a handle that is one of our live allocations
+         * is used (a slot held something else and the read of it stopped
+         * the Vita, 2846). */
+        const ULONG64 *raw = (const ULONG64 *)Arg->pAllocationList;
+        C_ASSERT(sizeof(DXGK_PRESENTALLOCATIONINFO) == 32);
+        if ((Arg->Flags.Blt || Arg->Flags.ColorFill) && raw != NULL) {
+            ULONG64 q[9] = {0};
+            for (ULONG i = 0; i < 9 && MmIsAddressValid((PVOID)(raw + i)) && MmIsAddressValid((PUCHAR)(raw + i) + 7); i++)
+                q[i] = raw[i];
+            src = LiveOrNull(a, (HANDLE)(ULONG_PTR)q[4 * DXGK_PRESENT_SOURCE_INDEX]);
+            dst = LiveOrNull(a, (HANDLE)(ULONG_PTR)q[4 * DXGK_PRESENT_DESTINATION_INDEX]);
+        }
+    } else if (Arg->pAllocationList != NULL) {
+        src = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+        dst = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+    }
+    if (Arg->Flags.Blt)
+        a->LastPresentShape = (Arg->NumSrcAllocations & 0xFF) | (Arg->NumDstAllocations & 0xFF) << 8 |
+                              (src != NULL ? 1u << 24 : 0) | (dst != NULL ? 2u << 24 : 0);
     if (a->Hdmi.Switch) {
-        MW_ALLOCATION *s_ = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
-        MW_ALLOCATION *d_ = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+        MW_ALLOCATION *s_ = src;
+        MW_ALLOCATION *d_ = dst;
         a->Hdmi.LastPresentFlags = (LONG)Arg->Flags.Value;
         a->Hdmi.LastPresentSrcWH = s_ != NULL ? (LONG)(s_->Width << 16 | (s_->Height & 0xFFFF) | ((s_->Flags & MW_ALLOC_PRIMARY) ? 0x8000u : 0)) : 0;
         a->Hdmi.LastPresentDstWH = d_ != NULL ? (LONG)(d_->Width << 16 | (d_->Height & 0xFFFF) | ((d_->Flags & MW_ALLOC_PRIMARY) ? 0x8000u : 0)) : 0;
@@ -300,8 +432,8 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
         op->Rotate = Arg->Flags.Rotate ? a->RotDeg : 0;
         /* A present's allocation list has fixed slots; an unused one has
          * no allocation. */
-        op->Src = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
-        op->Dst = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+        op->Src = src;
+        op->Dst = dst;
         /* Which allocations those were, for the look-up at submission. */
         op->SrcSerial = op->Src != NULL ? op->Src->Serial : 0;
         op->DstSerial = op->Dst != NULL ? op->Dst->Serial : 0;
@@ -312,6 +444,7 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
             op->Rects[i] = Arg->pDstSubRects[i];
         /* Both allocations must be resident (and their pages known). */
         for (UINT i = DXGK_PRESENT_SOURCE_INDEX;
+             !MwGpuMmu() && Arg->pPatchLocationListOut != NULL &&
              i <= DXGK_PRESENT_DESTINATION_INDEX && Arg->PatchLocationListOutSize > 0; i++) {
             if (Arg->pAllocationList[i].hDeviceSpecificAllocation == NULL)
                 continue;
@@ -419,6 +552,94 @@ static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
     return va != NULL ? va + (SIZE_T)Alloc->MdlPage * PAGE_SIZE : NULL;
 }
 
+/* ---- MW_ESCAPE_READ: a cached allocation's bytes, to the caller ----
+ *
+ * The Vulkan driver's window present with no Direct3D runtime: the frame
+ * is copied on the GPU into an MW_ALLOC_CACHED allocation (as d3d10umd's
+ * blt presents are) and read here, into the swap chain's DIB section,
+ * instead of by the process from a write-combined mapping (100 to 700 MB/s,
+ * the lower figure for emulated x86 code). DxgkDdiEscape runs at
+ * PASSIVE_LEVEL on the calling thread, so Dst is an address of the calling
+ * process; a 32-bit process's is zero-extended by its UMD.
+ *
+ * The allocation is found in LiveAllocs by its pointer and pinned for the
+ * copy, as a present's is: a destroy or an eviction on another thread waits
+ * for the pin (WaitForPins). The rows read are cleaned and invalidated
+ * first, as before a blt present from such an allocation (DoPresentPinned):
+ * the caches hold the frame this allocation had the last time it was read.
+ * Nothing writes it through the caches, so there is never a dirty line for
+ * the clean to write back over the GPU's pixels. */
+NTSTATUS MwEscapeRead(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_READ_DATA *D)
+{
+    MW_ALLOCATION *alloc, *found = NULL;
+    PMDL mdl = NULL;
+    PUCHAR src;
+    SIZE_T have;
+    KIRQL irql;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    /* The probe: does this KMD have the escape? */
+    if (D->hAllocation == 0 && D->Size == 0)
+        return STATUS_SUCCESS;
+    if (Esc->hDevice == NULL || D->Size == 0 || D->Dst == 0)
+        return STATUS_INVALID_PARAMETER;
+    alloc = MwAllocFromHandle(A, (D3DKMT_HANDLE)D->hAllocation);
+    if (alloc == NULL)
+        return STATUS_INVALID_HANDLE;
+
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
+        if (CONTAINING_RECORD(e, MW_ALLOCATION, Live) == alloc) {
+            found = alloc;
+            break;
+        }
+    }
+    if (found != NULL) {
+        InterlockedIncrement(&found->Pins);
+        mdl = found->Mdl;
+    }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    if (found == NULL)
+        return STATUS_INVALID_HANDLE;
+
+    /* Only what the GPU wrote and nothing maps: not the display's surfaces,
+     * not dxgkrnl's own, not a write-combined buffer (slow, and mapped by
+     * its owner anyway). */
+    if ((alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU | MW_ALLOC_PRIMARY)) != MW_ALLOC_CACHED) {
+        st = STATUS_NOT_SUPPORTED;
+        goto out;
+    }
+    have = (SIZE_T)alloc->MdlPages << PAGE_SHIFT;
+    if (mdl == NULL || have == 0) {
+        st = STATUS_DEVICE_NOT_READY;       /* not resident */
+        goto out;
+    }
+    if (D->Offset > have || D->Size > have - D->Offset) {
+        st = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    src = AllocationVa(alloc, mdl);
+    if (src == NULL) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+    src += (SIZE_T)D->Offset;
+    MwDcCleanInvalidate(src, (SIZE_T)D->Size);
+    __try {
+        ProbeForWrite((PVOID)(ULONG_PTR)D->Dst, (SIZE_T)D->Size, 1);
+        RtlCopyMemory((PVOID)(ULONG_PTR)D->Dst, src, (SIZE_T)D->Size);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        st = GetExceptionCode();
+    }
+    if (NT_SUCCESS(st)) {
+        InterlockedIncrement(&A->EscapeReads);
+        InterlockedAdd64(&A->EscapeReadBytes, (LONG64)D->Size);
+    }
+out:
+    Unpin(alloc);
+    return st;
+}
+
 static void ClipRect(RECT *R, LONG W, LONG H)
 {
     if (R->left < 0) R->left = 0;
@@ -439,17 +660,19 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     /* The picture's size in the framebuffer: the firmware's, or a smaller
      * source mode's that the window scales (MwScrW, scanout.c). */
     UINT sw = MwScrW(A), sh = MwScrH(A);
+    ULONG dsrc = MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) ? MwDualSourceOfAlloc(A, Op->Dst)
+                                                                                        : 0;
 
-    if (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) &&
-        MwDualSourceOfAlloc(A, Op->Dst) == 1) {
+    if (dsrc != 0) {
         /* HdmiExtend: a primary of source 1's goes to source 1's
-         * framebuffer, unrotated (rotation is source 0's). */
-        MW_SRC2 *s2 = &A->Hdmi.S2;
+         * framebuffer, unrotated (rotation is source 0's). TripleDisplay:
+         * source 2's to source 2's. */
+        MW_SRC2 *s2 = MwSrcN(A, dsrc);
         if (s2->FbVa == NULL) {
             A->PresentSkips++;
             return;
         }
-        MwScan2ToFb(A);
+        MwScanSrcToFb(A, s2);
         dst = s2->FbVa;
         dstW = (LONG)s2->FbW;
         dstH = (LONG)s2->FbH;
@@ -472,6 +695,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     } else {
         dst = AllocationVa(Op->Dst, DstMdl);
         if (dst == NULL) {
+            if (Op->Dst == NULL) A->SkipDstNone++; else A->SkipDstPages++;
             A->PresentSkips++;
             return;
         }
@@ -482,6 +706,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     if (Op->Kind == MW_PRESENT_BLT) {
         src = AllocationVa(Op->Src, SrcMdl);
         if (src == NULL) {
+            A->SkipSrcPages++;
             A->PresentSkips++;
             return;
         }
@@ -666,14 +891,418 @@ static void FinishPreempt(MW_ADAPTER *A)
     A->NeedDpc = TRUE;
 }
 
+/* ---- the timestamp counter (timestamp.h) ---- */
+
+static mw_u32 TsRead(void *Context, mw_u32 Offset)
+{
+    return MK_RD((MK_GPU *)Context, Offset);
+}
+
+static void TsWrite(void *Context, mw_u32 Offset, mw_u32 Value)
+{
+    MK_WR((MK_GPU *)Context, Offset, Value);
+}
+
+static mw_u64 TsNow(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    __isb(_ARM64_BARRIER_SY);
+    return (mw_u64)_ReadStatusReg(ARM64_CNTVCT_EL0);
+}
+
+static void TsHw(MW_ADAPTER *A, MW_TS_HW *H)
+{
+    H->Read = TsRead;
+    H->Write = TsWrite;
+    H->Now = TsNow;
+    H->Context = &A->Gpu;
+}
+
+/* A timestamp chain about to start: hold the counter and wait (bounded,
+ * MW_TS_ACTIVE_WAIT_US) until it propagates, as kbase does before it
+ * reads. Held: the head's RunningTimestamp or the overlap chain's
+ * OvTimestamp (the counter is counted, MwTsGet). Interrupt level. */
+static void JobTimestampGet(MW_ADAPTER *A, BOOLEAN *Held)
+{
+    MW_TS_HW hw;
+    TsHw(A, &hw);
+    (void)MwTsGet(&A->Ts, &hw);
+    *Held = TRUE;
+}
+
+/* A chain's counter reference, let go wherever the chain stops running:
+ * done, failed, timed out, soft-stopped (a resumed chain takes a new one
+ * in Kick), and reset (SyncReset). Interrupt level. */
+static void TimestampLetGo(MW_ADAPTER *A, BOOLEAN *Held)
+{
+    if (*Held) {
+        MW_TS_HW hw;
+        TsHw(A, &hw);
+        MwTsPut(&A->Ts, &hw);
+        *Held = FALSE;
+    }
+}
+
+static void StopJobTimestamp(MW_ADAPTER *A)
+{
+    TimestampLetGo(A, &A->RunningTimestamp);
+}
+
+static void StopOvTimestamp(MW_ADAPTER *A)
+{
+    TimestampLetGo(A, &A->OvTimestamp);
+}
+
+/* A submission's first chain is starting: how long it waited. */
+static void MarkStarted(MW_ADAPTER *A, MW_SUBMISSION *s)
+{
+    if (s->Started)
+        return;
+    s->Started = TRUE;
+    if (s->SubmitTick != 0) {
+        A->WaitCount++;
+        MwTickAdd(&A->WaitTicks, &A->WaitMaxTicks, s->SubmitTick);
+        if (s->BehindOther) {
+            ULONG64 ignored = 0;
+            A->WaitOtherCount++;
+            MwTickAdd(&ignored, &A->WaitOtherMaxTicks, s->SubmitTick);
+        }
+    }
+}
+
+/* The head completed while the next submission's chain ran beside it:
+ * that chain is the (new) head's running chain now. */
+static void PromoteOv(MW_ADAPTER *A)
+{
+    A->RunningSlot = A->OvSlot;
+    A->RunningCtx = A->Queue[A->QHead].Ctx;
+    A->RunningFlag = A->OvFlag;
+    A->RunningTimestamp = A->OvTimestamp;
+    A->RunningAs = A->OvAs;     /* and its hold on the address space */
+    A->OvAs = 0;
+    A->RunningOverlap = TRUE;
+    A->JobStart = A->OvJobStart;
+    A->JobStartTick = A->OvStartTick;
+    A->StopAsked = FALSE;
+    A->Running = TRUE;
+    A->OvTimestamp = FALSE;
+    A->OvRunning = FALSE;
+}
+
+/* Shape 1: may a chain of S run beside the head's? Only on the address
+ * space the head's chain runs on, as that is bound now: the same context (the
+ * mark speaks of the submission before it there) and root, and no page table changed since its last flush (AcquireVirtualAs
+ * flushes then, which is left to the next chain that starts alone). */
+static BOOLEAN OvSameAs(MW_ADAPTER *A, const MW_SUBMISSION *S)
+{
+    const MW_AS_SLOT *slot = &A->AddressSpaces.Slots[A->RunningAs];
+
+    if (A->RunningAs == 0 || A->BindingAs != 0 || A->AsResetRequired || (S->Info & MW_SUB_REJECTED) ||
+        S->Ctx == NULL || S->Ctx != A->Queue[A->QHead].Ctx || !S->Ctx->Virtual || S->Ctx->Faulted || S->Ctx->Device->Process == NULL)
+        return FALSE;
+    return slot->Owner == S->Ctx->Device->Process &&
+           slot->Root == (ULONG64)InterlockedCompareExchange64(&S->Ctx->RootPa, 0, 0) &&
+           slot->PtGen == (ULONG64)InterlockedCompareExchange64(&A->PtGen, 0, 0);
+}
+
+/* JobSlotOverlap: start the next submission's next chain on the free
+ * slot beside the head's last chain, when slots_calc.h says it may. */
+static void KickOverlap(MW_ADAPTER *A)
+{
+    MW_OV_VIEW v;
+    MW_SUBMISSION *h, *n;
+    const MW_COMMAND *c;
+    ULONG why;
+
+    if (A->SlotOverlap == MW_OVERLAP_OFF || !A->Running || A->OvRunning || A->QCount < 2)
+        return;
+    h = &A->Queue[A->QHead];
+    n = SecondSub(A);
+    RtlZeroMemory(&v, sizeof(v));
+    v.Mode = A->SlotOverlap;
+    v.GpuUp = A->GpuUp;
+    v.PreemptPending = A->PreemptPending;
+    v.ClkPending = A->ClkPending != 0;
+    v.HeadRunning = A->Running;
+    v.HeadSlot = A->RunningSlot;
+    v.OvRunning = A->OvRunning;
+    v.QCount = A->QCount;
+    v.HeadNext = h->Next;
+    v.HeadCount = h->Count;
+    v.SecondNext = n->Next;
+    v.SecondCount = n->Count;
+    v.SecondResumeTail = n->ResumeTail;
+    if (n->Next < n->Count) {
+        v.SecondType = n->Commands[n->Next].Type;
+        v.SecondSlot = n->Commands[n->Next].Slot;
+    }
+    v.SameDevice = h->Dev == NULL || n->Dev == NULL || h->Dev == n->Dev;
+    why = MwOvDecide(&v);
+    if (why == MW_OV_UNMARKED && !n->OvUnmarked) {
+        n->OvUnmarked = TRUE;
+        A->OverlapUnmarked++;
+    }
+    if (why != MW_OV_START)
+        return;
+    if (MwGpuMmu()) {
+        if (!OvSameAs(A, n))
+            return;
+        A->OvAs = A->RunningAs;
+        MwAsRetain(&A->AddressSpaces, A->OvAs, A->AddressSpaces.Slots[A->OvAs].Owner,
+                   A->AddressSpaces.Slots[A->OvAs].Root);
+    }
+
+    c = &n->Commands[n->Next++];
+    MarkStarted(A, n);
+    n->Overlapped = TRUE;
+    A->OvSlot = c->Slot;
+    A->OvFlag = (A->ChainFlag++ & 1) != 0;
+    A->OvJobStart = KeQueryInterruptTime();
+    A->OvStartTick = MwTick();
+    MwBusyCredit(&A->Busy, 1, A->OvStartTick);
+    A->OvRunning = TRUE;
+    A->OverlapStarts++;
+    /* Only this slot's stale bits. MmuIrqStatus is left alone: it may be
+     * the head's chain's fault, not yet collected. */
+    (void)MkJobTakeStatus(&A->Gpu, c->Slot);
+    if ((c->Type & MW_CMD_TYPE_MASK) == MW_CMD_JOB_TIMESTAMP)
+        JobTimestampGet(A, &A->OvTimestamp);
+    if (A->OvAs != 0)
+        MkJobStartAs(&A->Gpu, c->Slot, c->Jc, A->OvFlag, A->OvAs);
+    else
+        MkJobStart(&A->Gpu, c->Slot, c->Jc, A->OvFlag);
+}
+
+/* Fault notifications are made under the same interrupt lock as completion.
+ * A page fault has an identifiable submitted fence, so the WDDM 2.0
+ * scheduler can retire it and recover the affected device. */
+static void VirtualFault(MW_ADAPTER *A, MW_SUBMISSION *S, NTSTATUS Status, ULONG MmuBits)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+
+    const MW_PROCESS *process = S->Ctx != NULL ? S->Ctx->Device->Process : NULL;
+    if (S->Ctx != NULL)
+        S->Ctx->Faulted = TRUE;
+    A->VirtFaults++;
+    A->VirtFaultStatus = (ULONG)Status;
+    n.InterruptType = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
+    n.DmaPageFaulted.FaultedFenceId = S->FenceId;
+    n.DmaPageFaulted.FaultedProcessHandle = process != NULL ? process->DxgkHandle : NULL;
+    n.DmaPageFaulted.FaultedPrimitiveAPISequenceNumber = (UINT64)-1;
+    n.DmaPageFaulted.FaultedBindTableEntry = (UINT)-1;
+    n.DmaPageFaulted.FaultedPipelineStage = DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
+    if (A->AsResetRequired)
+        n.DmaPageFaulted.PageFaultFlags = DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED;
+
+    if (MmuBits != 0) {
+        MW_AS_FAULT f = MwDecodeAsFault(A->Gpu.LastMmuFault);
+
+        n.DmaPageFaulted.FaultedVirtualAddress = A->Gpu.LastFaultAddress;
+        n.DmaPageFaulted.PageTableLevel = f.Level;
+        if (f.Access == 3)
+            n.DmaPageFaulted.PageFaultFlags |= DXGK_PAGE_FAULT_WRITE;
+        A->LastFaultStatus = A->Gpu.LastMmuFault;
+        A->LastFaultAddress = A->Gpu.LastFaultAddress;
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "maliwddm: AS%u context %p process %p fence %u: MMU %02x access %u source %04x VA %I64x reset %u\n",
+                   A->RunningAs, S->Ctx, n.DmaPageFaulted.FaultedProcessHandle, S->FenceId,
+                   f.Exception, f.Access, f.Source, A->LastFaultAddress, (UINT)A->AsResetRequired);
+    } else {
+        n.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode = 1;
+        n.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (UINT)Status & 0x7fffffff;
+    }
+    A->LastCompletedFence = S->FenceId;
+    A->NeedDpc = TRUE;
+    A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+}
+
+/* The head's chain was collected as failed, or is about to be reset away,
+ * while the overlap chain runs: that one goes too (the reset that follows
+ * stops it anyway), and the rest of its submission is dropped as a failed
+ * head's is. Interrupt level. */
+static void AbortOv(MW_ADAPTER *A)
+{
+    MW_SUBMISSION *n = SecondSub(A);
+    ULONG js;
+
+    if (!A->OvRunning)
+        return;
+    js = MkJobSlotStatus(&A->Gpu, A->OvSlot);
+    MkJobHardStop(&A->Gpu, A->OvSlot);
+    ChainEnded(A, A->OvSlot, A->OvStartTick, n, MW_PERF_JOB_FAILED | MW_PERF_JOB_OVERLAP | (js & 0xFF), FALSE);
+    StopOvTimestamp(A);
+    A->OvRunning = FALSE;
+    MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->OvStartTick);
+    n->Next = n->Count;
+    n->ResumeTail = 0;
+    A->OverlapAborts++;
+    if (A->OvAs != 0) {
+        /* Shape 1: off the GPU before its address space goes, and its
+         * fence retired as faulted, by Kick. */
+        if (!MkJobWaitIdle(&A->Gpu, A->OvSlot))
+            A->AsResetRequired = TRUE;
+        (void)MkJobTakeStatus(&A->Gpu, A->OvSlot);
+        MwAsRelease(&A->AddressSpaces, A->OvAs);
+        A->OvAs = 0;
+        n->Info |= MW_SUB_REJECTED;
+    }
+}
+
+/* I1: a paging flush of the running chain's address space timed out, so
+ * the chain may still reach stale translations. Translation off, the chain
+ * stopped, and its submission faulted: VirtualFault adds
+ * DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED while AsResetRequired is set, and
+ * nothing starts until a GPU reset (Kick). The paging fence that waits for
+ * this is held (wddm2x.c CopyHold). Interrupt lock held. */
+void MwAbortVirtualRunning(MW_ADAPTER *A, ULONG As)
+{
+    MK_GPU *gpu = &A->Gpu;
+    ULONG slot = A->RunningSlot;
+
+    A->AsResetRequired = TRUE;
+    if (A->OvRunning && A->OvAs == As) {
+        /* Beside it, or alone while the head is collected: Kick faults
+         * its submission after the reset. */
+        MkAsMaskFault(gpu, As);
+        (void)MkAsProgram(gpu, As, 0);
+        AbortOv(A);
+        if (!A->Running)
+            MwAsForget(&A->AddressSpaces.Slots[As], TRUE);
+    }
+    if (!A->Running || A->RunningAs != As || A->QCount == 0)
+        return;
+    MkAsMaskFault(gpu, As);
+    (void)MkAsProgram(gpu, As, 0);
+    MkJobHardStop(gpu, slot);
+    (void)MkJobWaitIdle(gpu, slot);
+    (void)MkJobTakeStatus(gpu, slot);
+    StopJobTimestamp(A);
+    A->Running = FALSE;
+    A->StopAsked = FALSE;
+    MwAsRelease(&A->AddressSpaces, As);
+    MwAsForget(&A->AddressSpaces.Slots[As], TRUE);
+    VirtualFault(A, &A->Queue[A->QHead], STATUS_IO_TIMEOUT, 0);
+    A->RunningAs = 0;
+    A->QHead = (A->QHead + 1) % MW_QUEUE_DEPTH;
+    A->QCount--;
+    A->JobsFailed++;
+}
+
+/* The public callers hold the interrupt lock. No job has been started
+ * on this slot. It stays usable: the next bind waits for the command in
+ * flight and starts again at LOCK (MkAsProgramStep), so an abandoned bind
+ * leaves nothing behind. Quarantining it here took all seven slots within
+ * a minute of a desktop in shape 1 (a paging flush or another context's
+ * turn cancels a bind many times a second), after which every submission
+ * faulted with STATUS_DEVICE_BUSY: dwm left with 0x8898008d every 20 s,
+ * Explorer made devices in a loop (Vita 2026-12-14). Only a bind that
+ * timed out is quarantined (AcquireVirtualAs). */
+void MwCancelVirtualBind(MW_ADAPTER *A)
+{
+    ULONG as = A->BindingAs;
+
+    if (as != 0) {
+        MkAsMaskFault(&A->Gpu, as);
+        MwAsForget(&A->AddressSpaces.Slots[as], FALSE);
+        A->BindingAs = 0;
+    }
+}
+
+static NTSTATUS AcquireVirtualAs(MW_ADAPTER *A, MW_CONTEXT *Ctx)
+{
+    const MW_PROCESS *owner = Ctx->Device->Process;
+    ULONG64 root = (ULONG64)InterlockedCompareExchange64(&Ctx->RootPa, 0, 0);
+    ULONG as = A->BindingAs;
+
+    if (Ctx->Faulted || owner == NULL || root == 0 || A->PteAddressUnits != MW_PTE_UNITS) {
+        MwCancelVirtualBind(A);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (as != 0 && (A->BindingRoot != root || A->BindingOwner != owner)) {
+        MwCancelVirtualBind(A);
+        as = 0;
+    }
+    /* A quarantined slot whose command has ended is usable again: it has
+     * no owner, and a bind starts at LOCK and flushes it. Not while a
+     * GPU reset is owed (stale translations, MwAbortVirtualRunning). */
+    for (ULONG i = 1; as == 0 && !A->AsResetRequired && i < MW_AS_COUNT; i++)
+        if (A->AddressSpaces.Slots[i].Unusable && MkAsIdle(&A->Gpu, i)) {
+            A->AddressSpaces.Slots[i].Unusable = FALSE;
+            A->AsHealed++;
+        }
+    if (as == 0)
+        as = MwAsChoose(&A->AddressSpaces, A->Gpu.F.AsPresent, owner);
+    if (as == MW_AS_NONE)
+        return STATUS_DEVICE_BUSY;
+
+    MW_AS_SLOT *slot = &A->AddressSpaces.Slots[as];
+    ULONG64 gen = (ULONG64)InterlockedCompareExchange64(&A->PtGen, 0, 0);
+    /* Still bound, but page tables changed since its last flush
+     * (maliwddm.h PtGen). A flush that does not end makes it a bind. */
+    if (!A->BindingAs && slot->Owner == owner && slot->Root == root && slot->PtGen != gen) {
+        if (MkAsFlush(&A->Gpu, as)) {
+            slot->PtGen = gen;
+            A->PtFlushes++;
+        } else {
+            slot->Root = 0;
+        }
+    }
+    if (A->BindingAs || slot->Owner != owner || slot->Root != root) {
+        ULONG64 now = MwTick();
+        if (!A->BindingAs) {
+            A->BindingGen = gen;
+            A->BindingAs = as;
+            A->BindingStep = 0;
+            A->BindingRoot = root;
+            A->BindingOwner = owner;
+            A->BindingTick = now;
+        }
+        ULONG step = A->BindingStep;
+
+        if (!MkAsProgramStep(&A->Gpu, as, root, &A->BindingStep)) {
+            /* Give each in-progress command five milliseconds, sampled
+             * by the queue poll DPC without spinning under the IRQ lock. */
+            if (step != A->BindingStep)
+                A->BindingTick = now;
+            if (now - A->BindingTick < A->PerfHz / 200)
+                return STATUS_PENDING;
+
+            MwCancelVirtualBind(A);
+            A->AddressSpaces.Slots[as].Unusable = TRUE;     /* until a GPU reset */
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "maliwddm: AS%u bind timed out (AS_STATUS)\n", as);
+            return STATUS_IO_TIMEOUT;
+        }
+        if ((ULONG64)InterlockedCompareExchange64(&Ctx->RootPa, 0, 0) != root) {
+            MwCancelVirtualBind(A);
+            return STATUS_DEVICE_NOT_READY;
+        }
+        A->BindingAs = 0;
+        slot->PtGen = A->BindingGen;
+        MkAsUnmaskFault(&A->Gpu, as);
+    }
+    MwAsRetain(&A->AddressSpaces, as, owner, root);
+    A->RunningAs = as;
+    return STATUS_SUCCESS;
+}
+
 /* Start the next job chain, completing every submission that has none left
  * and answering a preemption request when nothing is running. Called with
  * the queue owned (interrupt level). */
 static void Kick(MW_ADAPTER *A)
 {
-    while (!A->Running && A->QCount != 0) {
+    while (!A->Running && !A->AsResetRequired && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
 
+        if (MwGpuMmu() && ((s->Info & MW_SUB_REJECTED) ||
+            (!A->GpuUp && s->Count != 0 && s->Ctx != NULL && s->Ctx->Virtual))) {
+            MwCancelVirtualBind(A);
+            VirtualFault(A, s, (s->Info & MW_SUB_REJECTED) ?
+                         STATUS_INVALID_PARAMETER : STATUS_DEVICE_NOT_READY, 0);
+            A->QHead = (A->QHead + 1) % MW_QUEUE_DEPTH;
+            A->QCount--;
+            continue;
+        }
         if (!A->GpuUp || s->Next >= s->Count) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
@@ -681,13 +1310,41 @@ static void Kick(MW_ADAPTER *A)
             NotifyCompleted(A, s->FenceId);
             A->QHead = (A->QHead + 1) % MW_QUEUE_DEPTH;
             A->QCount--;
+            /* The next submission's chain started beside this one: it is
+             * the head's chain now (and the loop ends). */
+            if (A->OvRunning)
+                PromoteOv(A);
             continue;
         }
-        if (A->PreemptPending && A->Slice != 0) {
+        /* The head stopped part way while the next submission's chain
+         * runs (MaybeStop does not ask for that, but a chain can report a
+         * stop by itself): nothing starts until that chain is collected. */
+        if (A->OvRunning)
+            break;
+        if (A->PreemptPending && A->Slice != 0 && A->BindingAs == 0) {
             /* Nothing is running: answer before anything else starts. */
             if (FenceBefore(s->FenceId, A->PreemptFence) && s->Next != 0 && s->ResumeTail == 0)
                 A->StopsAtBoundary++;
             FinishPreempt(A);
+            continue;
+        }
+        /* Chains only: a kernel-built present or a null packet runs no
+         * job, and win32k's GDI context has no page table to bind. */
+        if (MwGpuMmu() && s->Count != 0 && s->Ctx != NULL && s->Ctx->Virtual) {
+            NTSTATUS st = AcquireVirtualAs(A, s->Ctx);
+            if (st == STATUS_PENDING)
+                return;
+            if (!NT_SUCCESS(st)) {
+                VirtualFault(A, s, st, 0);
+                A->QHead = (A->QHead + 1) % MW_QUEUE_DEPTH;
+                A->QCount--;
+                continue;
+            }
+        }
+        if (A->RunningAs != 0 && A->PreemptPending && A->Slice != 0) {
+            /* A deferred bind finished. Let the preemption go first. */
+            MwAsRelease(&A->AddressSpaces, A->RunningAs);
+            A->RunningAs = 0;
             continue;
         }
         /* No chain runs: a clock change asked for is written here, before
@@ -696,25 +1353,16 @@ static void Kick(MW_ADAPTER *A)
         const MW_COMMAND *c = &s->Commands[s->Next++];
         ULONG64 jc = s->ResumeTail != 0 ? s->ResumeTail : c->Jc;
         s->ResumeTail = 0;
-        if (!s->Started) {
-            s->Started = TRUE;
-            if (s->SubmitTick != 0) {
-                A->WaitCount++;
-                MwTickAdd(&A->WaitTicks, &A->WaitMaxTicks, s->SubmitTick);
-                if (s->BehindOther) {
-                    ULONG64 ignored = 0;
-                    A->WaitOtherCount++;
-                    MwTickAdd(&ignored, &A->WaitOtherMaxTicks, s->SubmitTick);
-                }
-            }
-        }
+        MarkStarted(A, s);
         A->RunningSlot = c->Slot;
         A->RunningCtx = s->Ctx;
         A->RunningFlag = (A->ChainFlag++ & 1) != 0;
+        A->RunningOverlap = FALSE;
         A->StopAsked = FALSE;
-        A->Running = TRUE;
         A->JobStart = KeQueryInterruptTime();
         A->JobStartTick = MwTick();
+        MwBusyCredit(&A->Busy, 0, A->JobStartTick);
+        A->Running = TRUE;
         /* A bubble: this chain could have started when the last one ended. */
         if (A->LastJobEndTick != 0 && s->SubmitTick != 0 && s->SubmitTick <= A->LastJobEndTick)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
@@ -722,15 +1370,24 @@ static void Kick(MW_ADAPTER *A)
         A->LastJobEndTick = 0;
         (void)MkJobTakeStatus(&A->Gpu, c->Slot);
         InterlockedExchange(&A->Gpu.MmuIrqStatus, 0);
-        MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
+        /* Only a chain the UMD tagged (it writes a timestamp) holds the
+         * counter; every other chain starts exactly as before. */
+        if ((c->Type & MW_CMD_TYPE_MASK) == MW_CMD_JOB_TIMESTAMP)
+            JobTimestampGet(A, &A->RunningTimestamp);
+        if (A->RunningAs != 0)
+            MkJobStartAs(&A->Gpu, c->Slot, jc, A->RunningFlag, A->RunningAs);
+        else
+            MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
     }
+    /* JobSlotOverlap: the next submission's chain beside the head's. */
+    KickOverlap(A);
     /* TimeSlice 0 answers here only: the queue has drained, every DMA
      * buffer ran to its end and was notified complete, so the answer hands
      * nothing back and nothing is resubmitted (dxgkrnl submits nothing on
      * the node while its preemption packet waits). */
-    if (!A->Running && A->PreemptPending)
+    if (!MwChainsRunning(A) && A->PreemptPending)
         FinishPreempt(A);
-    if (!A->Running)
+    if (!MwChainsRunning(A))
         MwGpuClkBetweenChains(A);
 }
 
@@ -756,6 +1413,12 @@ static void MaybeStop(MW_ADAPTER *A)
         return;
     if (A->QCount == 0 || !FenceBefore(A->Queue[A->QHead].FenceId, A->PreemptFence))
         return;
+    /* JobSlotOverlap: the next submission has a chain running or done
+     * beside this one. The head is let finish, so that never two
+     * submissions are handed back part way (one context keeps one resume
+     * point). */
+    if (A->OvRunning || (A->QCount >= 2 && SecondSub(A)->Overlapped))
+        return;
     MkJobSoftStop(&A->Gpu, A->RunningSlot, A->RunningFlag);
     A->StopAsked = TRUE;
     A->StopSlowSeen = FALSE;
@@ -763,9 +1426,64 @@ static void MaybeStop(MW_ADAPTER *A)
     A->SoftStops++;
 }
 
-/* Collect the running chain's outcome. TRUE if it finished, either way, or
- * stopped. */
-static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
+/* The overlap chain failed while the head's chain runs: the head's goes,
+ * as in AbortOv. */
+static void AbortHead(MW_ADAPTER *A)
+{
+    MW_SUBMISSION *h = &A->Queue[A->QHead];
+    ULONG js;
+
+    if (!A->Running)
+        return;
+    js = MkJobSlotStatus(&A->Gpu, A->RunningSlot);
+    MkJobHardStop(&A->Gpu, A->RunningSlot);
+    JobEnded(A, MW_PERF_JOB_FAILED | (js & 0xFF), FALSE);
+    StopJobTimestamp(A);
+    A->Running = FALSE;
+    A->StopAsked = FALSE;
+    MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
+    h->Next = h->Count;
+    h->ResumeTail = 0;
+    A->OverlapAborts++;
+    if (A->RunningAs != 0) {
+        if (!MkJobWaitIdle(&A->Gpu, A->RunningSlot))
+            A->AsResetRequired = TRUE;
+        (void)MkJobTakeStatus(&A->Gpu, A->RunningSlot);
+        MwAsRelease(&A->AddressSpaces, A->RunningAs);
+        A->RunningAs = 0;
+        h->Info |= MW_SUB_REJECTED;
+    }
+}
+
+/* After a failed chain: why, as LastFaultStatus and LastFaultAddress say
+ * it, and the GPU started over. The failed chain's submission has already
+ * been cut short; any chain still running has been aborted. */
+static void FaultReset(MW_ADAPTER *A, ULONG Slot)
+{
+    MK_GPU *gpu = &A->Gpu;
+
+    A->JobsFailed++;
+    /* Above 600 MHz a fault may be the clock: back to 594 MHz first. */
+    MwGpuClkFallback(A);
+    A->LastFaultStatus = gpu->LastMmuFault;
+    A->LastFaultAddress = gpu->LastFaultAddress;
+    /* Not an MMU fault (a job fault such as DATA_INVALID 0x58): say which
+     * slot and where the chain stood, in the same two fields. Bit 31 marks
+     * it: slot in bits 8-9, the job status in the low byte, and the
+     * address is JS_HEAD, the job that faulted. 7.11.47. */
+    if (A->LastFaultStatus == 0 && A->LastFaultAddress == 0) {
+        A->LastFaultStatus = 0x80000000u | (Slot & 3) << 8 | (A->LastJsStatus & 0xFF);
+        A->LastFaultAddress = MkJobHead(gpu, Slot);
+    }
+    gpu->Resets++;
+    if (!MkGpuBringup(gpu))
+        A->GpuUp = FALSE;
+    MwTsHardwareReset(&A->Ts);
+}
+
+/* Collect the head's running chain's outcome. TRUE if it finished, either
+ * way, or stopped. */
+static BOOLEAN ReapHead(MW_ADAPTER *A, BOOLEAN CheckTimeout)
 {
     MK_GPU *gpu = &A->Gpu;
     ULONG slot = A->RunningSlot;
@@ -775,10 +1493,13 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     if (!A->Running)
         return FALSE;
     bits = MkJobTakeStatus(gpu, slot);
-    if (bits & (1u << (16 + slot)) || gpu->MmuIrqStatus != 0) {
+    ULONG mmuBits = A->RunningAs != 0 ?
+        ((ULONG)gpu->MmuIrqStatus | MkAsTakeFault(gpu, A->RunningAs)) &
+            ((1u << A->RunningAs) | (1u << (16 + A->RunningAs))) : (ULONG)gpu->MmuIrqStatus;
+    if (bits & (1u << (16 + slot)) || mmuBits != 0) {
         A->LastJsStatus = MkJobSlotStatus(gpu, slot);
         failed = TRUE;
-        if (A->LastJsStatus == JS_STATUS_STOPPED && gpu->MmuIrqStatus == 0) {
+        if (A->LastJsStatus == JS_STATUS_STOPPED && mmuBits == 0) {
             if (!A->StopAsked) {
                 A->StopUnasked++;
             } else {
@@ -791,7 +1512,12 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
                 } else {
                     MW_SUBMISSION *s = &A->Queue[A->QHead];
                     JobEnded(A, MW_PERF_JOB_STOPPED | JS_STATUS_STOPPED, CheckTimeout);
+                    StopJobTimestamp(A);
                     A->Running = FALSE;
+                    if (A->RunningAs != 0) {
+                        MwAsRelease(&A->AddressSpaces, A->RunningAs);
+                        A->RunningAs = 0;
+                    }
                     A->StopAsked = FALSE;
                     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
                     A->StopsTaken++;
@@ -815,26 +1541,154 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     }
 
     JobEnded(A, failed ? MW_PERF_JOB_FAILED | (A->LastJsStatus & 0xFF) : JS_STATUS_DONE, CheckTimeout);
+    StopJobTimestamp(A);
     A->Running = FALSE;
     A->StopAsked = FALSE;
     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
+    if (A->RunningAs != 0) {
+        ULONG as = A->RunningAs;
+
+        MwAsRelease(&A->AddressSpaces, as);
+        if (failed) {
+            MW_SUBMISSION *s = &A->Queue[A->QHead];
+            BOOLEAN disabled, stopped;
+
+            /* Which job, for the probe counters (Wd_Flt*): the process,
+             * the slot, the chain's first job and the one it stood at,
+             * how long after its submission, and when. */
+            {
+                const MW_PROCESS *p = s->Ctx != NULL ? s->Ctx->Device->Process : NULL;
+                ULONG n = s->Next != 0 ? s->Next - 1 : 0;
+                ULONG64 head = MkJobHead(gpu, slot);
+
+                RtlZeroMemory(A->FaultRec, sizeof(A->FaultRec));
+                if (p != NULL)
+                    RtlCopyMemory(&A->FaultRec[0], p->Image, 16);
+                A->FaultRec[4] = slot | n << 8 | s->Count << 16;
+                A->FaultRec[5] = (ULONG)s->Commands[n].Jc;
+                A->FaultRec[6] = (ULONG)head;
+                A->FaultRec[7] = (ULONG)((MwTick() - s->SubmitTick) * 1000000 / A->PerfHz);    /* us */
+                A->FaultRec[8] = (ULONG)(KeQueryInterruptTime() / 10000000);                   /* s since boot */
+                A->FaultRec[9] = s->FenceId;
+            }
+            MkAsMaskFault(gpu, as);
+            /* A translation fault can leave the job stalled on the AS.
+             * Disable translation before waiting for the slot to stop. */
+            disabled = MkAsProgram(gpu, as, 0);
+            if (!MkJobWaitIdle(gpu, slot))
+                MkJobHardStop(gpu, slot);
+            stopped = MkJobWaitIdle(gpu, slot);
+            A->AsResetRequired = !disabled || !stopped;
+            /* A chain beside it ran on the same address space, and the
+             * fault may have been its. */
+            AbortOv(A);
+            VirtualFault(A, s, STATUS_DEVICE_HARDWARE_ERROR, mmuBits);
+            MwAsForget(&A->AddressSpaces.Slots[as], A->AsResetRequired);
+            A->QHead = (A->QHead + 1) % MW_QUEUE_DEPTH;
+            A->QCount--;
+            A->JobsFailed++;
+        }
+        A->RunningAs = 0;
+        InterlockedExchange(&gpu->MmuIrqStatus, 0);
+        if (failed)
+            return TRUE;
+    }
     if (!failed) {
         A->JobsDone++;
         return TRUE;
     }
     /* A fault leaves the address space stopped: start the GPU over, and
-     * drop the rest of this submission (its later chains depend on it). */
-    A->JobsFailed++;
-    /* Above 600 MHz a fault may be the clock: back to 594 MHz first. */
-    MwGpuClkFallback(A);
-    A->LastFaultStatus = gpu->LastMmuFault;
-    A->LastFaultAddress = gpu->LastFaultAddress;
+     * drop the rest of this submission (its later chains depend on it).
+     * A chain of the next submission running beside it goes as well: the
+     * reset would stop it, and an MMU fault may have been its. */
     A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
     A->Queue[A->QHead].ResumeTail = 0;
-    gpu->Resets++;
-    if (!MkGpuBringup(gpu))
-        A->GpuUp = FALSE;
+    AbortOv(A);
+    if (MwGpuMmu())
+        RtlZeroMemory(&A->AddressSpaces, sizeof(A->AddressSpaces));
+    FaultReset(A, slot);
     return TRUE;
+}
+
+/* Collect the overlap chain's outcome (JobSlotOverlap). It is never
+ * soft-stopped; a stop it reports is a failure. TRUE if it finished. */
+static BOOLEAN ReapOv(MW_ADAPTER *A, BOOLEAN CheckTimeout)
+{
+    MK_GPU *gpu = &A->Gpu;
+    MW_SUBMISSION *n = SecondSub(A);
+    ULONG slot = A->OvSlot, bits, js = JS_STATUS_DONE;
+    BOOLEAN failed;
+
+    if (!A->OvRunning)
+        return FALSE;
+    bits = MkJobTakeStatus(gpu, slot);
+    ULONG mmuBits = A->OvAs != 0 ?
+        ((ULONG)gpu->MmuIrqStatus | MkAsTakeFault(gpu, A->OvAs)) &
+            ((1u << A->OvAs) | (1u << (16 + A->OvAs))) : (ULONG)gpu->MmuIrqStatus;
+    if (bits & (1u << (16 + slot)) || mmuBits != 0) {
+        js = MkJobSlotStatus(gpu, slot);
+        failed = TRUE;
+    } else if (bits & (1u << slot)) {
+        failed = FALSE;
+    } else if (CheckTimeout && (KeQueryInterruptTime() - A->OvJobStart) / 10000 > MW_JOB_TIMEOUT_MS) {
+        js = MkJobSlotStatus(gpu, slot);
+        MkJobHardStop(gpu, slot);
+        A->JobsTimedOut++;
+        failed = TRUE;
+    } else {
+        return FALSE;
+    }
+    ChainEnded(A, slot, A->OvStartTick, n,
+               MW_PERF_JOB_OVERLAP | (failed ? MW_PERF_JOB_FAILED | (js & 0xFF) : JS_STATUS_DONE), CheckTimeout);
+    StopOvTimestamp(A);
+    A->OvRunning = FALSE;
+    MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->OvStartTick);
+    if (!failed) {
+        if (A->OvAs != 0) {
+            MwAsRelease(&A->AddressSpaces, A->OvAs);
+            A->OvAs = 0;
+        }
+        A->JobsDone++;
+        return TRUE;
+    }
+    A->LastJsStatus = js;
+    n->Next = n->Count;
+    n->ResumeTail = 0;
+    if (A->OvAs != 0) {
+        /* Shape 1: as a failed head (ReapHead), no GPU reset but the
+         * address space gone. The head's chain goes with it, and Kick
+         * retires both fences as faulted. */
+        ULONG as = A->OvAs;
+        BOOLEAN disabled;
+
+        MkAsMaskFault(gpu, as);
+        disabled = MkAsProgram(gpu, as, 0);
+        if (!MkJobWaitIdle(gpu, slot))
+            MkJobHardStop(gpu, slot);
+        if (!disabled || !MkJobWaitIdle(gpu, slot))
+            A->AsResetRequired = TRUE;
+        MwAsRelease(&A->AddressSpaces, as);
+        A->OvAs = 0;
+        n->Info |= MW_SUB_REJECTED;
+        A->LastFaultStatus = mmuBits != 0 ? gpu->LastMmuFault : 0x80000000u | (slot & 3) << 8 | (js & 0xFF);
+        A->LastFaultAddress = mmuBits != 0 ? gpu->LastFaultAddress : MkJobHead(gpu, slot);
+        AbortHead(A);
+        MwAsForget(&A->AddressSpaces.Slots[as], A->AsResetRequired);
+        A->JobsFailed++;
+        InterlockedExchange(&gpu->MmuIrqStatus, 0);
+        return TRUE;
+    }
+    AbortHead(A);
+    FaultReset(A, slot);
+    return TRUE;
+}
+
+/* Collect what the GPU finished, on either slot. TRUE if anything did. */
+static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
+{
+    BOOLEAN head = ReapHead(A, CheckTimeout);
+    BOOLEAN ov = ReapOv(A, CheckTimeout);
+    return head || ov;
 }
 
 /* From the ISR, after MkIsr has collected the status. */
@@ -917,7 +1771,7 @@ static BOOLEAN SyncPoll(PVOID Context)
 
     a->PollRuns++;
     a->LastPollTick = MwTick();
-    if (Reap(a, TRUE))
+    if (Reap(a, TRUE) || (MwGpuMmu() && !a->Running && a->QCount != 0))
         Kick(a);
     MaybeStop(a);
     if (a->NeedDpc) {
@@ -932,6 +1786,164 @@ static BOOLEAN Synchronize(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID C
     BOOLEAN ret = FALSE;
     NTSTATUS st = A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, Routine, Context, 0, &ret);
     return NT_SUCCESS(st) && ret;
+}
+
+/* Routine run synchronized with the interrupt, and so with
+ * SetVidPnSourceAddress, which dxgkrnl calls at the interrupt's level and
+ * under its lock. FALSE if it could not be run that way (the caller then
+ * runs it as it is). Below DIRQL, never from inside such a routine. */
+BOOLEAN MwSyncRun(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context)
+{
+    BOOLEAN ret = FALSE;
+
+    if (A->Dxgk.DxgkCbSynchronizeExecution == NULL || A->Dxgk.DeviceHandle == NULL)
+        return FALSE;
+    return NT_SUCCESS(A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, Routine, Context, 0, &ret));
+}
+
+typedef struct _MW_TIMESTAMP_READ {
+    MW_ADAPTER *Adapter;
+    ULONG64 Cycles, CpuTicks, WaitTicks;
+    mw_u32 Flags;
+    ULONG64 GpuHz, AnchorCycles, AnchorCpuTicks;
+    ULONG Refs, ActiveSeen, ActiveTimeouts, Starts, Reanchors, Underflows;
+} MW_TIMESTAMP_READ;
+
+static BOOLEAN SyncTimestamp(PVOID Context)
+{
+    MW_TIMESTAMP_READ *req = (MW_TIMESTAMP_READ *)Context;
+    MW_ADAPTER *a = req->Adapter;
+    MW_TS_HW hw;
+    int ok;
+
+    if (!a->GpuUp || a->Stopping)
+        return FALSE;
+    TsHw(a, &hw);
+    ok = MwTsRead(&a->Ts, &hw, &req->Cycles, &req->CpuTicks, &req->Flags);
+    req->WaitTicks = a->Ts.LastWait;
+    req->GpuHz = a->Ts.GpuHz;
+    req->AnchorCycles = a->Ts.AnchorGpu;
+    req->AnchorCpuTicks = a->Ts.AnchorCpu;
+    req->Refs = a->Ts.Refs;
+    req->ActiveSeen = a->Ts.ActiveSeen;
+    req->ActiveTimeouts = a->Ts.ActiveTimeouts;
+    req->Starts = a->Ts.Starts;
+    req->Reanchors = a->Ts.Reanchors;
+    req->Underflows = a->Ts.Underflows;
+    return ok != 0;
+}
+
+/* Reserved 0: the raw TIMESTAMP, as in 2740; its rate is what GPU-info
+ * reports. MW_TIMESTAMP_DIAG: the same read with the measurement behind
+ * it. The read is at interrupt level into the stack; the escape buffer is
+ * written here, at PASSIVE. */
+NTSTATUS MwEscapeTimestamp(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
+{
+    MW_ESCAPE_TIMESTAMP_DATA *d = (MW_ESCAPE_TIMESTAMP_DATA *)Esc->pPrivateDriverData;
+    MW_TIMESTAMP_READ req;
+
+    RtlZeroMemory(&req, sizeof(req));
+    req.Adapter = A;
+    if (d->Reserved != 0 && d->Reserved != MW_TIMESTAMP_DIAG)
+        return STATUS_INVALID_PARAMETER;
+    if (d->Reserved == MW_TIMESTAMP_DIAG && Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_TIMESTAMP_DIAG_DATA))
+        return STATUS_INVALID_PARAMETER;
+    if (!A->GpuUp || A->Stopping || !Synchronize(A, SyncTimestamp, &req))
+        return STATUS_DEVICE_NOT_READY;
+    d->Cycles = req.Cycles;
+    if (d->Reserved == MW_TIMESTAMP_DIAG) {
+        MW_ESCAPE_TIMESTAMP_DIAG_DATA *x = (MW_ESCAPE_TIMESTAMP_DIAG_DATA *)d;
+        x->CpuTicks = req.CpuTicks;
+        x->CpuHz = A->Ts.CpuHz;
+        x->GpuHz = req.GpuHz;
+        x->AnchorCycles = req.AnchorCycles;
+        x->AnchorCpuTicks = req.AnchorCpuTicks;
+        x->WaitTicks = req.WaitTicks;
+        x->Flags = req.Flags;
+        x->Refs = req.Refs;
+        x->ActiveSeen = req.ActiveSeen;
+        x->ActiveTimeouts = req.ActiveTimeouts;
+        x->Starts = req.Starts;
+        x->Reanchors = req.Reanchors;
+        x->Underflows = req.Underflows;
+        x->Reserved2 = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* StartDevice, right after the GPU came up and before the adapter can
+ * submit or take an escape: the anchor the rate is measured from. The
+ * counter runs for this one read (a few microseconds) and is stopped. */
+void MwTimestampStart(MW_ADAPTER *A)
+{
+    MW_TS_HW hw;
+    ULONG64 gpu = 0, cpu = 0;
+    mw_u32 flags = 0;
+
+    A->RunningTimestamp = FALSE;
+    A->OvTimestamp = FALSE;
+    MwTsInit(&A->Ts, (ULONG64)_ReadStatusReg(ARM64_CNTFRQ_EL0));
+    TsHw(A, &hw);
+    (void)MwTsRead(&A->Ts, &hw, &gpu, &cpu, &flags);
+    MwLog(A, L"TsAnchorFlags", flags);
+    MwLog(A, L"TsAnchorWait", (ULONG)A->Ts.LastWait);
+    MwLog(A, L"TsAnchorGpuLo", (ULONG)gpu);
+    MwLog(A, L"TsAnchorGpuHi", (ULONG)(gpu >> 32));
+    MwLog(A, L"TsAnchorCpuLo", (ULONG)cpu);
+    MwLog(A, L"TsAnchorCpuHi", (ULONG)(cpu >> 32));
+}
+
+static BOOLEAN SyncTimestampStop(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    MW_TS_HW hw;
+
+    StopJobTimestamp(a);
+    StopOvTimestamp(a);
+    if (a->Ts.Refs != 0 && a->Gpu.Regs != NULL) {
+        TsHw(a, &hw);
+        hw.Write(hw.Context, MW_TS_REG_GPU_CMD, MW_TS_CMD_STOP);
+    }
+    MwTsHardwareReset(&a->Ts);
+    return TRUE;
+}
+
+/* Adapter stop, after MwCommandStop and before StopGpu: nobody holds the
+ * counter afterwards, and a later StartDevice begins from a stopped one
+ * (review N2: 2740 left RunningTimestamp set across a stop). */
+void MwTimestampStop(MW_ADAPTER *A)
+{
+    if (A->Gpu.Regs == NULL) {
+        A->RunningTimestamp = FALSE;
+        A->OvTimestamp = FALSE;
+        MwTsHardwareReset(&A->Ts);
+        return;
+    }
+    if (!Synchronize(A, SyncTimestampStop, A))
+        (void)SyncTimestampStop(A);
+}
+
+/* GPU-info (PASSIVE): sample both parameters under the same interrupt
+ * synchronization as the live escape. An unmeasured or rejected rate
+ * leaves the timestamp parameters unavailable. */
+ULONG64 MwTimestampInfo(MW_ADAPTER *A, ULONG64 *Cycles)
+{
+    MW_TIMESTAMP_READ req;
+    const mw_u32 decided = MW_TS_FLAG_RATE_FROZEN | MW_TS_FLAG_RATE_REJECTED;
+    const mw_u32 previous = A->Ts.Flags;
+
+    RtlZeroMemory(&req, sizeof(req));
+    req.Adapter = A;
+    if (!A->GpuUp || A->Stopping || !Synchronize(A, SyncTimestamp, &req))
+        return 0;
+    if (!(previous & decided) && (req.Flags & decided)) {
+        MwLog(A, L"TsGpuHz", (ULONG)req.GpuHz);
+        MwLog(A, L"TsFlags", req.Flags);
+    }
+    if (!(req.Flags & MW_TS_FLAG_RATE_FROZEN))
+        return 0;
+    *Cycles = req.Cycles;
+    return req.GpuHz;
 }
 
 /* The fallback for interrupts that never arrive, and the job timeout. */
@@ -961,7 +1973,10 @@ static VOID PollDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 void MwArmPoll(MW_ADAPTER *A)
 {
     LARGE_INTEGER due;
-    due.QuadPart = -10000LL * (A->PollMs != 0 ? A->PollMs : MW_POLL_MS);
+    ULONG ms = A->PollMs != 0 ? A->PollMs : MW_POLL_MS;
+    if (A->BindingAs != 0)
+        ms = 1;
+    due.QuadPart = -10000LL * ms;
     KeSetTimer(&A->PollTimer, due, &A->PollDpc);
 }
 
@@ -981,12 +1996,16 @@ static BOOLEAN SyncVsync(PVOID Context)
         MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
     }
-    /* And source 1's target, from the same emulated tick (hpd.c). */
-    if (MwDualOn(a) && a->Hdmi.S2.Active) {
+    /* And source 1's target, from the same emulated tick (hpd.c);
+     * TripleDisplay's source 2's too. */
+    for (ULONG src = 1; src < MwSrcCount(a); src++) {
+        const MW_SRC2 *s2 = MwSrcN(a, src);
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n2 = {0};
+        if (!s2->Active)
+            continue;
         n2.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n2.CrtcVsync.VidPnTargetId = a->Hdmi.S2.Target;
-        n2.CrtcVsync.PhysicalAddress = a->Hdmi.S2.ShownAddr;
+        n2.CrtcVsync.VidPnTargetId = s2->Target;
+        n2.CrtcVsync.PhysicalAddress = s2->ShownAddr;
         MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
     }
@@ -1062,6 +2081,12 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
+    /* DirectFlip: an application's buffer is only read within itself (its
+     * rows as the UMD laid them out), as MwDualCopy does. */
+    if (!(P->Flags & MW_ALLOC_PRIMARY) && (pitch < w * 4 || (SIZE_T)pitch * h > P->Size)) {
+        A->FlipCopySkips++;
+        return;
+    }
     for (ULONG y = 0; y < h; y++)
         RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
     A->FlipCopies++;
@@ -1133,10 +2158,13 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     /* HdmiExtend: source 1's flip, if it was not scanned out at once, to
      * the copy thread; without a primary, or invisible, it is done as it is.
      * Without the copy thread it is shown as it stands (a copy takes
-     * CopyLock, which a DPC cannot). */
-    if (MwDualOn(a) && a->Hdmi.S2.Active) {
-        MW_SRC2 *s2 = &a->Hdmi.S2;
+     * CopyLock, which a DPC cannot). TripleDisplay: source 2's the same
+     * way. */
+    for (ULONG src = 1; src < MwSrcCount(a); src++) {
+        MW_SRC2 *s2 = MwSrcN(a, src);
         LONG seq = s2->FlipSeq;
+        if (!s2->Active)
+            continue;
         if (seq != s2->ShownSeq) {
             if (s2->ScanAlloc != NULL && s2->Visible && a->CopyThread != NULL) {
                 if (InterlockedCompareExchange(&s2->CopyBusy, 1, 0) == 0)
@@ -1243,6 +2271,25 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     InterlockedDecrement(&a->VsyncInCb);
 }
 
+/* DirectFlip: the window onto the framebuffer after a copy, if no later
+ * flip has come meanwhile (which SetVidPnSourceAddress may have put on
+ * the window already). Synchronized with the flips. */
+typedef struct _DF_TOFB {
+    MW_ADAPTER *A;
+    LONG Seq;
+} DF_TOFB;
+
+static BOOLEAN DfToFbSync(PVOID Ctx)
+{
+    DF_TOFB *t = (DF_TOFB *)Ctx;
+
+    if (t->A->FlipSeq == t->Seq) {
+        t->A->Hdmi.ToFbFrom = 3;
+        MwScanToFb(t->A);
+    }
+    return TRUE;
+}
+
 /* Copies the current primary to the framebuffer when the vsync DPC asks,
  * and then lets the next vsync report that flip. It reads which primary
  * under CopyLock, so an allocation freed meanwhile is not touched. */
@@ -1269,7 +2316,36 @@ static VOID CopyThread(PVOID Context)
             PHYSICAL_ADDRESS addr = a->ScanAddr;
             ULONG64 flipped = a->FlipTick;
 
-            if (MwScanUsable(a, p)) {
+            if (p != NULL && !(p->Flags & MW_ALLOC_PRIMARY) && a->DirectFlip) {
+                /* DirectFlip: DWM flipped to an application's buffer and
+                 * the window did not go onto it at the flip. Entered now if
+                 * it has no slot address (MwScanLateMap) and shown,
+                 * synchronized with the flips (MwDfShow). What still
+                 * cannot be shown is copied at most once per
+                 * DirectFlipCopyMs, and the flips between are reported
+                 * done with the picture before them: up to 7.11.47.2799
+                 * every one was copied, 33 MB at 4K in 43 to 130 ms, back
+                 * to back, and the TV run hung the whole system. */
+                ULONG64 now = KeQueryInterruptTime();
+                MwScanLateMap(a, p);
+                if (MwDfShow(a, NULL, p, seq)) {
+                    a->LastPath = 1;
+                } else if (a->SourceVisible && !a->Stopping && MwDfCopyDue(now, a->DfCopyTick, a->DfCopyMs)) {
+                    ULONG before = a->FlipCopies;
+                    ShowPrimary(a, p);
+                    if (a->FlipCopies != before) {
+                        DF_TOFB t;
+                        a->DfCopies++;
+                        a->DfCopyTick = KeQueryInterruptTime();
+                        t.A = a;
+                        t.Seq = seq;
+                        if (!MwSyncRun(a, DfToFbSync, &t))
+                            (void)DfToFbSync(&t);
+                    }
+                } else {
+                    a->DfCopyDrops++;
+                }
+            } else if (MwScanUsable(a, p)) {
                 /* The display controller reads it; a flip that raced the
                  * switch is put right here. */
                 if (!a->ScanShowing)
@@ -1287,12 +2363,17 @@ static VOID CopyThread(PVOID Context)
             if (flipped != 0)
                 MwTickAdd(&a->FlipWaitTicks, &a->FlipWaitMaxTicks, flipped);
         }
-        if (MwDualOn(a) && a->Hdmi.S2.CopyBusy)
-            MwDualCopy(a);
+        for (ULONG src = 1; src < MwSrcCount(a); src++)
+            if (MwSrcN(a, src)->CopyBusy)
+                MwDualCopy(a, MwSrcN(a, src));
         ExReleaseFastMutex(&a->CopyLock);
         InterlockedExchange(&a->CopyBusy, 0);
-        if (MwDualOn(a))
-            InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
+        for (ULONG src = 1; src < MwSrcCount(a); src++)
+            InterlockedExchange(&MwSrcN(a, src)->CopyBusy, 0);
+        /* After a fault turned scan-out off, flips come here: ScanFaultRetry
+         * (scanout.c) may turn it on again. Without the setting it only
+         * writes the turn-off to the registry. */
+        MwScanRetry(a);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1306,8 +2387,10 @@ void MwCopyForget(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Freed)
         InterlockedCompareExchangePointer((PVOID volatile *)&A->ScanAlloc, NULL, Alloc);
         if (A->ShownAlloc == Alloc)
             A->ShownAlloc = NULL;
-        /* HdmiExtend's source 1; NULL without it. */
+        /* HdmiExtend's source 1 and TripleDisplay's source 2; NULL
+         * without them. */
         InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S2.ScanAlloc, NULL, Alloc);
+        InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S3.ScanAlloc, NULL, Alloc);
     } else {
         /* Mdl = NULL, once the presents copying from it are done; under
          * CopyLock still, for the copy thread. */
@@ -1366,11 +2449,22 @@ void MwCommandStop(MW_ADAPTER *A)
      * stopping the adapter, and a chain stopped part way belongs to a
      * submission it already took back. */
     A->PreemptPending = FALSE;
+    if (MwGpuMmu())
+        A->BindingAs = 0;
     if (A->CopyThread != NULL) {
         PKTHREAD t = A->CopyThread;
         A->CopyStop = TRUE;
         KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
-        KeWaitForSingleObject(t, Executive, KernelMode, FALSE, NULL);
+        {
+            /* As MwHpdStop's wait: no end, logged every 5 s (Copy_StopWaitS). */
+            LARGE_INTEGER step;
+            ULONG waited = 0;
+            step.QuadPart = -50000000ll;
+            while (KeWaitForSingleObject(t, Executive, KernelMode, FALSE, &step) == STATUS_TIMEOUT) {
+                waited += 5;
+                MwLog(A, L"Copy_StopWaitS", waited);
+            }
+        }
         A->CopyThread = NULL;
         ObDereferenceObject(t);
     }
@@ -1395,8 +2489,10 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
     /* The context: where a preempted submission leaves its resume point,
      * and which waits were behind another context's chain. Only compared
      * and written to with TimeSlice set. Paging submissions have none. */
-    if (!Arg->Flags.Paging)
+    if (!Arg->Flags.Paging) {
         sub.Ctx = (MW_CONTEXT *)Arg->hContext;
+        sub.Dev = sub.Ctx != NULL ? sub.Ctx->Device : NULL;     /* JobSlotOverlap 2 */
+    }
     /* A present: done here, on the CPU; the submission then carries no
      * job and completes at once. */
     if (!Arg->Flags.Paging && priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv) &&
@@ -1413,6 +2509,8 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
         sub.Count = priv->Count;
         RtlCopyMemory(sub.Commands, priv->Commands, sub.Count * sizeof(MW_COMMAND));
     }
+    if (MwGpuMmu() && sub.Count != 0)
+        return MwQueueVirtual(a, sub.Ctx, sub.FenceId, NULL, 0, TRUE);
     sub.Info = (sub.Count & MW_SUB_CHAINS) | (Arg->Flags.Paging ? MW_SUB_PAGING : 0);
     if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv) || priv->Reserved != MW_DMA_MAGIC)
         sub.Info |= MW_SUB_NOPRIV;
@@ -1427,6 +2525,25 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
         InterlockedExchange(&a->PollArmed, 1) == 0)
         MwArmPoll(a);
     a->Submits++;
+    return sync.Status;
+}
+
+NTSTATUS MwQueueVirtual(MW_ADAPTER *A, MW_CONTEXT *Ctx, ULONG Fence,
+                        const MW_COMMAND *Commands, UINT Count, BOOLEAN Rejected)
+{
+    MW_SUBMISSION sub = {0};
+    MW_SYNC sync = { A, &sub, STATUS_DEVICE_NOT_READY };
+
+    sub.FenceId = Fence;
+    sub.SubmitTick = MwTick();
+    sub.Ctx = Ctx;
+    sub.Count = Count;
+    sub.Info = Count | (Rejected ? MW_SUB_REJECTED : 0);
+    if (Count != 0)
+        RtlCopyMemory(sub.Commands, Commands, Count * sizeof(*Commands));
+    (void)Synchronize(A, SyncSubmit, &sync);
+    if (NT_SUCCESS(sync.Status) && !A->Stopping && InterlockedExchange(&A->PollArmed, 1) == 0)
+        MwArmPoll(A);
     return sync.Status;
 }
 
@@ -1525,7 +2642,9 @@ static void TdrSnap(MW_ADAPTER *a)
 
     RtlZeroMemory(t, sizeof(*t));
     t->Node = a->TdrNode;
-    t->Running = a->Running;
+    /* Bit 1: a chain of the next submission ran beside it on slot 1
+     * (JobSlotOverlap); Slot and the rest are the head's chain's. */
+    t->Running = (ULONG)a->Running | (a->OvRunning ? 2u : 0u);
     t->Slot = a->RunningSlot;
     t->RunMs = a->Running ? (ULONG)((it - a->JobStart) / 10000) : 0;
     if (a->Gpu.Regs != NULL && a->GpuUp) {
@@ -1610,7 +2729,12 @@ static BOOLEAN SyncReset(PVOID Context)
     TdrSnap(a);
     if (a->Running)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
+    if (a->OvRunning)
+        MkJobHardStop(&a->Gpu, a->OvSlot);
+    StopJobTimestamp(a);
+    StopOvTimestamp(a);
     a->Running = FALSE;
+    a->OvRunning = FALSE;
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
     MwGpuClkResetFault(a);
     a->QHead = a->QCount = 0;
@@ -1620,9 +2744,64 @@ static BOOLEAN SyncReset(PVOID Context)
     a->PreemptPending = FALSE;
     a->StopAsked = FALSE;
     a->ResetGen++;
+    if (MwGpuMmu()) {
+        RtlZeroMemory(&a->AddressSpaces, sizeof(a->AddressSpaces));
+        a->RunningAs = a->OvAs = 0;
+        a->BindingAs = 0;
+        a->AsResetRequired = FALSE;
+    }
     if (a->Gpu.Regs != NULL) {
         a->Gpu.Resets++;
         a->GpuUp = MkGpuBringup(&a->Gpu);
+    }
+    MwTsHardwareReset(&a->Ts);
+    /* The reset removed every cached translation (I1, B1). */
+    if (MwGpuMmu())
+        MwCopyHoldAfterReset(a, a->TdrNode == 0xFFFFFFFFu);
+    return TRUE;
+}
+
+/* Node 1's TDR with copy-node packets held (B1). Held for stale
+ * translations: the chain that could reach them was stopped
+ * (MwAbortVirtualRunning) and nothing has started since, so the GPU starts
+ * over with node 0's queue kept. The held fences are aborted. */
+typedef struct {
+    MW_ADAPTER *A;
+    BOOLEAN Held;
+    ULONG LastAborted;
+} MW_COPY_RESET;
+
+static BOOLEAN SyncCopyReset(PVOID Context)
+{
+    MW_COPY_RESET *r = (MW_COPY_RESET *)Context;
+    MW_ADAPTER *a = r->A;
+    BOOLEAN gpuReset = a->AsResetRequired;
+
+    if (!MwGpuMmu())
+        return TRUE;
+    r->Held = MwCopyHoldAbort(a, &r->LastAborted);
+    if (!gpuReset)
+        return TRUE;
+    if (MwChainsRunning(a)) {
+        /* Something runs after all: the whole GPU, queue included. */
+        a->TdrNode = 0;
+        return SyncReset(a);
+    }
+    MwCancelVirtualBind(a);
+    RtlZeroMemory(&a->AddressSpaces, sizeof(a->AddressSpaces));
+    a->RunningAs = a->OvAs = 0;
+    a->BindingAs = 0;
+    a->AsResetRequired = FALSE;
+    a->ResetGen++;
+    if (a->Gpu.Regs != NULL) {
+        a->Gpu.Resets++;
+        a->GpuUp = MkGpuBringup(&a->Gpu);
+    }
+    MwTsHardwareReset(&a->Ts);
+    Kick(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
     }
     return TRUE;
 }
@@ -1689,10 +2868,13 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     if (Arg->NodeOrdinal == MW_COPY_NODE) {     /* nothing runs there */
+        MW_COPY_RESET r = {a, FALSE, 0};
+
         a->TdrNode = Arg->NodeOrdinal;
         (void)Synchronize(a, SyncTdrSnapOnly, a);
+        (void)Synchronize(a, SyncCopyReset, &r);
         MwTdrLogQueue(a);
-        Arg->LastAbortedFenceId = MwCopyNodeFence();
+        Arg->LastAbortedFenceId = r.Held ? r.LastAborted : MwCopyNodeFence();
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
@@ -1814,13 +2996,20 @@ static BOOLEAN SyncPerf(PVOID Context)
     d->Submissions = a->Submissions;
     d->RingNext = a->RingNext;
     RtlCopyMemory(d->Ring, a->Ring, sizeof(d->Ring));
+    d->BusyTicks = a->Busy.Busy;
+    d->OverlapTicks = a->Busy.Overlap;
+    d->OverlapMode = a->SlotOverlap;
+    d->OverlapStarts = a->OverlapStarts;
+    d->OverlapUnmarked = a->OverlapUnmarked;
+    d->OverlapAborts = a->OverlapAborts;
     return TRUE;
 }
 
 /* The queue's counters, copied at its interrupt level so one reading is
  * consistent, into D (the escape's buffer, which may be paged: the copy
- * goes through non-paged pool). PASSIVE_LEVEL. */
-NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
+ * goes through non-paged pool). Size: the caller's buffer, at least
+ * MW_PERF_V1_SIZE. PASSIVE_LEVEL. */
+NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D, ULONG Size)
 {
     MW_PERF_SNAP p;
     MW_ESCAPE_PERF_DATA *tmp = (MW_ESCAPE_PERF_DATA *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), MW_TAG);
@@ -1852,6 +3041,14 @@ NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     D->Submissions = tmp->Submissions;
     D->RingNext = tmp->RingNext;
     RtlCopyMemory(D->Ring, tmp->Ring, sizeof(D->Ring));
+    if (Size >= RTL_SIZEOF_THROUGH_FIELD(MW_ESCAPE_PERF_DATA, OverlapAborts)) {
+        D->BusyTicks = tmp->BusyTicks;
+        D->OverlapTicks = tmp->OverlapTicks;
+        D->OverlapMode = tmp->OverlapMode;
+        D->OverlapStarts = tmp->OverlapStarts;
+        D->OverlapUnmarked = tmp->OverlapUnmarked;
+        D->OverlapAborts = tmp->OverlapAborts;
+    }
     D->PollMs = A->PollMs;
     ExFreePoolWithTag(tmp, MW_TAG);
     return STATUS_SUCCESS;

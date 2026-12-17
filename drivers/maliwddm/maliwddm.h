@@ -16,13 +16,18 @@
 #include "../common/maligpu.h"
 #include "maliwddm_abi.h"
 #include "rotate.h"
+#include "panelrot_calc.h"
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
 #include "perfdata_calc.h"
 #include "scale.h"
 #include "dual_calc.h"
+#include "dflip_calc.h"
 #include "dp_calc.h"
+#include "timestamp.h"
+#include "slots_calc.h"
+#include "gpummu.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -31,7 +36,17 @@
 
 #define MW_TAG                  'dwlM'
 #define MW_SEGMENT_ID           1           /* the aperture segment */
-#define MW_SEGMENT_SIZE         (1024ULL * 1024 * 1024)
+/* The aperture segment's size: setting SegmentMB, 512 to 3072, default 2048
+ * (MwSegmentSize). VidMm keeps no more than this mapped for the GPU at once,
+ * and the UMD names every live allocation in every submission; a program
+ * holding more than the segment (Unigine Heaven 4.0, Direct3D 11 through
+ * DXVK at medium quality: 1.38 GB, 2026-12-09) had its allocations evicted
+ * and mapped back in turn, and its picture stopped on the frame before the
+ * first eviction while the GPU went on with no fault. 1 GB until 2778. GPU
+ * addresses come from their own 4 GB range (MK_VA_END) either way. */
+#define MW_SEGMENT_MB_DEFAULT   2048
+#define MW_SEGMENT_MB_MIN       512
+#define MW_SEGMENT_MB_MAX       3072
 #define MW_QUEUE_DEPTH          16          /* submissions the KMD holds */
 
 /* 1: a render-only adapter (no VidPN sources or children; another device's
@@ -87,6 +102,14 @@ typedef struct _MW_ALLOCATION {
     LIST_ENTRY Live;
     ULONG64 Serial;
     volatile LONG Pins;
+    /* TripleDisplay: the VidPN source this primary was last flipped on,
+     * plus 1 (0: never flipped). It tells two sources of one size apart
+     * (hpd.c MwDualSourceOfAlloc); nothing reads it without the setting. */
+    UCHAR FlipSrc;
+    /* DirectFlip: when this buffer was last flipped to or entered in a
+     * DirectFlip slot (A->DfStampSeq), for the slot that is given up when
+     * all are taken (dflip_calc.h MwDfPickSlot). Unused otherwise. */
+    ULONG DfStamp;
 } MW_ALLOCATION;
 
 /* One process's GPU memory (memory.c). Pid 0 is a free entry. */
@@ -134,7 +157,7 @@ typedef struct _MW_SRC2 {
     BOOLEAN Visible;
     BOOLEAN OnRes;              /* its framebuffer is the reserved one */
     BOOLEAN OnDpRes;            /* UsbcDp: its framebuffer is DP's reserved one */
-    ULONG Target;               /* MW_DUAL_PANEL or MW_DUAL_HDMI (UsbcDp: MW_DPX_HDMI or MW_DPX_DP) */
+    ULONG Target;               /* MW_DUAL_PANEL or MW_DUAL_HDMI (UsbcDp: MW_DPX_HDMI or MW_DPX_DP; TripleDisplay: MW_TRI_*) */
     UINT Width, Height;         /* the committed source mode */
     PHYSICAL_ADDRESS FbPa;
     PUCHAR FbVa;
@@ -145,6 +168,10 @@ typedef struct _MW_SRC2 {
     struct _MW_ALLOCATION *volatile ScanAlloc;
     volatile LONG FlipSeq, ShownSeq;
     volatile BOOLEAN Showing;   /* the window is on a primary, not on FbPa */
+    /* DirectFlip: the allocation the window was last pointed at, and the
+     * one before it (the VOP2 reads the old address until the frame
+     * ends); NULL on FbPa. Compared only, never followed. */
+    struct _MW_ALLOCATION *volatile WinAlloc, *volatile WinAllocPrev;
     volatile LONG CopyBusy;     /* the vsync DPC asked the copy thread for a copy */
     ULONG RefNum, RefDen;       /* the committed target mode's refresh rate */
     ULONG Flips, ScanFlips, Copies, CopySkips, NotMapped, Invisible, Vsyncs, ToFbs, Blts;
@@ -159,7 +186,8 @@ typedef struct _MW_DP {
     BOOLEAN Setting, On;
     BOOLEAN Present;            /* the firmware's alt mode is there and the sink's DPCD answered */
     BOOLEAN Connected;          /* what Windows was last told */
-    BOOLEAN Live;               /* VP1 and the link are running */
+    BOOLEAN Live;               /* the DP port and the link are running */
+    BOOLEAN TestHdmiRoute;      /* DpFix enabled the HDMI0 VOP route while VP0 drives DP */
     PUCHAR Ctl, Pma, Grf;
     mwh_u8 Pad[2];              /* the PHY pads of DP lanes 0 and 1 */
     UCHAR Dpcd[16];
@@ -167,7 +195,7 @@ typedef struct _MW_DP {
     MW_DP_TRAIN Train;
     ULONG Rate;                 /* the trained rate, 0 none */
     ULONG RopllDone;
-    MW_TIMING Wire;             /* what VP1 drives */
+    MW_TIMING Wire;             /* what DP's port drives */
     UCHAR Edid[MW_EDID_MAX];    /* StateLock, as the HDMI EDID */
     ULONG EdidSize;
     MW_TIMING Modes[MW_HDMI_MODES];
@@ -176,7 +204,42 @@ typedef struct _MW_DP {
     PHYSICAL_ADDRESS ResPa;
     SIZE_T ResBytes;
     BOOLEAN OnRes0;             /* source 0's framebuffer is this one */
-    ULONG PollN, Misses, AuxFails, ModeSets, ModeSetFails, TrainFails, Changes;
+    BOOLEAN StopParked;         /* MwHpdStop parked DP: its framebuffer is free to go */
+    BOOLEAN Panel;              /* a panel boot: child 0 is the panel, not HDMI (hpd.c MwHpdStart) */
+    /* DP's port and what clocks it: VP1 from VPLL (an HDMI boot: HDMI has
+     * VP0 and nobody else VPLL), or, with the panel at home on VP1, VP0
+     * from a GPLL or CPLL divider through Esmart0, as Android has it
+     * (dclk_vp0_src = GPLL 1188 MHz / 8 for 1080p60). GpllKhz and CpllKhz
+     * are the two PLLs as the CRU has them, TolPpm how far a divider's
+     * clock may be from the mode's (DpClockTolPpm). */
+    /* TripleDisplay (hpd.c MwHpdStart, dp_calc.h): next to the panel on
+     * VP1 and HDMI on VP0, DP is on VP2 through Esmart2, clocked by a GPLL
+     * or CPLL divider on dclk_vp2_src, and is child 2. Child is DP's child
+     * and target id: 1 (MW_DPX_DP) otherwise. LbDone: the Esmart line
+     * buffer mode Esmart2 needs has been written (dp.c). */
+    ULONG Vp;
+    ULONG Child;
+    BOOLEAN LbDone;
+    ULONG GpllKhz, CpllKhz, TolPpm;
+    ULONG ClkParent, ClkDiv, ClkKhz;
+    ULONG PollN, OffSkips, Misses, AuxFails, ModeSets, ModeSetFails, TrainFails, Changes;
+    /* DpAudio (dp.c DpAudioSetup, dp_calc.h): sound on the link from the
+     * SoC's spdif_tx3. AudioSetting: 0 never, 1 (default) to a sink whose
+     * EDID declares basic audio, 2 to any sink; only ever with the
+     * firmware's spdif_tx3 clock. BasicAudio is the EDID's (StateLock);
+     * AudioOn: the controller takes and sends audio now, which audjack.c
+     * reports to the audio driver's DisplayPort endpoint (AudSent). */
+    ULONG AudioSetting;
+    BOOLEAN BasicAudio, AudioOn;
+    UCHAR AudSent;
+    ULONG AudSends;
+    /* UsbcDpHotPlug (dp_calc.h MW_DP_FW_STATE, hpd.c DpFwCheck): 1 by
+     * default, which follows the firmware: with its VitaProUsbcDpHotPlug
+     * option on (the state variable is there) HotPlug is set at start, a DP
+     * child can be reported with no screen yet (Waiting), and the firmware's
+     * Generation is read once a second. 0, or the option off: as before. */
+    BOOLEAN HotPlugSetting, HotPlug, Waiting;
+    ULONG FwGen, FwChanges, FwFails;
 } MW_DP;
 
 typedef struct _MW_HDMI {
@@ -184,6 +247,8 @@ typedef struct _MW_HDMI {
     ULONG Source;               /* HdmiHpdSource: 0 IOC LEVEL_INT, 1 IOC PORT_LEVEL, 2 GPIO4_PC1 pad */
     ULONG PollMs, DebounceMs;
     BOOLEAN Audio;              /* HdmiAudio, on by default at level 3 */
+    BOOLEAN AudioNoEdid;        /* HdmiAudioNoEdid: audio to a sink that gives no EDID */
+    ULONG SdaDelayNs;           /* HdmiSdaDelayNs: DDC SDA falling delay, 360 as the board's DTS */
     BOOLEAN Dsi;                /* the firmware's screen is the DSI panel */
     BOOLEAN Expose;             /* the HDMI child is reported hot-plug aware */
     BOOLEAN Switch;             /* level 3: the driver sets modes */
@@ -191,6 +256,10 @@ typedef struct _MW_HDMI {
     BOOLEAN ScrambleSetting;    /* HdmiScrambling (default 1): modes above 340 MHz for a sink with SCDC */
     volatile BOOLEAN Scrambling; /* the mode on the wire is scrambled (hdmi.c) */
     ULONG ScrChecks, ScrLost, ScrRewrites, ScrSeen;
+    ULONG Yuv420Setting;        /* HdmiYuv420 (default 1): 0 none, 1 4:2:0 modes offered, 2 also as the default */
+    BOOLEAN Vp0Yuv;             /* VP0, its overlay and Esmart0 are set for YCbCr 4:2:0 (hdmi.c Vp0Yuv) */
+    BOOLEAN WinEdidSetting;     /* HdmiWinEdid (default 1): Windows reads WinEdid (hdmi_calc.h MwEdidForWindows) */
+    ULONG Vp0BgSaved;           /* VP0_DSP_BG before the first 4:2:0 mode set */
     ULONG64 NextScrCheck;
     ULONG HdmiChild;            /* the HDMI child's id: 0 on an HDMI boot, 1 next to the panel */
     ULONG Children;
@@ -221,6 +290,11 @@ typedef struct _MW_HDMI {
     BOOLEAN HaveBootEdid;
     MW_TIMING Modes[MW_HDMI_MODES];
     ULONG ModeCount;
+    /* The EDID QueryDeviceDescriptor gives Windows (StateLock): Edid with
+     * the limits raised for the modes beyond them (MwEdidForWindows);
+     * WinEdidFix its MW_WEDID_* bits, 0 when it is Edid unchanged. */
+    UCHAR WinEdid[MW_EDID_MAX];
+    ULONG WinEdidFix;
 
     /* The firmware's timing (Fw), and for a DSI boot the panel's real one. */
     MW_TIMING FwTiming, Panel;
@@ -301,17 +375,71 @@ typedef struct _MW_HDMI {
      * (0 by default); Extend says two sources were reported, which takes a
      * DSI boot at level 3 with the panel's timing known. PanelVp is the
      * port the panel is on (MW_PANEL_*): VP0 except while both outputs are
-     * in use. With Extend off none of this is used. */
+     * in use. With Extend off none of this is used. PanelPort is the
+     * hardware port MW_PANEL_VP2 stands for: 2 on the TaishanPi 3M, 1 on
+     * the Vita Pro (hpd.c KnownPanel), or HdmiExtendPort
+     * (PanelPortSetting, 0 unset). */
     BOOLEAN ExtendSetting, Extend;
     ULONG PanelVp;
+    ULONG PanelPort, PanelPortSetting;
+    /* The panel's home port, a copy of the adapter's PanelHome (scanout.c
+     * MwPanelHomeDetect): 0 the firmware lit it on VP0, as always; 1 or 2
+     * it lit it there through Esmart1 and VP0 is never the panel's. Then
+     * PanelPort is that port, PanelVp is MW_PANEL_VP2 from the start and
+     * nothing moves, restores or parks the panel. Vp0Ready: VP0's overlay
+     * and Esmart0's fixed registers have been written by this driver
+     * (hdmi.c MwHdmiVp0Statics), which a boot that left VP0 alone needs
+     * before the first HDMI or DisplayPort mode set. */
+    ULONG PanelHome;
+    BOOLEAN Vp0Ready;
     ULONG DualCommits, DualFails, LastDualSup;
     MW_SRC2 S2;
+    /* TripleDisplay (docs/SETTINGS.md, off by default): the panel, HDMI
+     * and DisplayPort as three targets with three sources. TripleSetting
+     * is the setting as read; Triple says three sources were reported
+     * (hpd.c MwHpdStart; TriWhy is why not, dp_calc.h MwTriWhy). S3 is
+     * source 2, as S2 is source 1. With Triple off none of it is used. */
+    BOOLEAN TripleSetting, Triple;
+    ULONG TriWhy, LastTriSup;
+    MW_SRC2 S3;
+
+    /* HdmiAudioJack (audjack.c): whether HDMI can carry audio now, sent to
+     * the woa-rk3576 audio driver (csaudiork3x) over its CsAudio callback.
+     * AudSent is what was sent last (0xFF nothing yet); AudResend is set by
+     * csaudiork3x's register broadcast, from its callback, and the poll
+     * thread sends again. */
+    BOOLEAN AudJackSetting;
+    PCALLBACK_OBJECT AudCb;
+    PVOID AudCbReg;
+    volatile LONG AudResend;
+    UCHAR AudSent;
+    ULONG AudSends, AudAsks;
 
     MW_DP Dp;
+
+    /* UsbcDpHdmi (hpd.c, vp0share_calc.h, docs/HDMI-HPD.md): on a panel
+     * boot with DisplayPort next to the panel at home, HDMI is child 2 and
+     * its HPD is polled; HDMI and DisplayPort take turns on VP0. Setting is
+     * the value as read (1 by default), On says this start runs it (Why:
+     * why not). HdmiThere and DpThere are what the poll thread sees,
+     * Owner who has VP0 (MW_VSH_*); Hdmi.Connected and Dp.Connected stay
+     * what Windows was told. Poll thread only; Handovers: commits. */
+    struct {
+        ULONG Setting, Why;
+        BOOLEAN On;
+        BOOLEAN HdmiThere, DpThere;
+        ULONG Owner, Held, Changes, Handovers;
+    } Hdx;
 } MW_HDMI;
+
+typedef struct _MW_PROCESS {
+    HANDLE DxgkHandle;
+    char Image[16];             /* its image name, for the fault record */
+} MW_PROCESS;
 
 typedef struct _MW_DEVICE {
     MW_ADAPTER *Adapter;
+    MW_PROCESS *Process;          /* VidMm owns the lifetime */
     /* The video decoder's session for this device (vdecproxy.c), opened at
      * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate. */
     struct _MW_VDEC_SESSION *Vdec;
@@ -319,6 +447,9 @@ typedef struct _MW_DEVICE {
 
 typedef struct _MW_CONTEXT {
     MW_DEVICE *Device;
+    volatile LONG64 RootPa;       /* SetRootPageTable publishes this before submit */
+    BOOLEAN Virtual;
+    BOOLEAN Faulted;             /* under the interrupt lock */
     /* A submission of this context that was preempted part way (TimeSlice,
      * command.c): its commands, the one to resume at and where in it. The
      * scheduler resubmits it with a new fence; the first submission of the
@@ -373,6 +504,13 @@ typedef struct _MW_SUBMISSION {
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
+    /* JobSlotOverlap 2: the dxgkrnl device it came from (NULL for paging),
+     * only compared, never followed. */
+    struct _MW_DEVICE *Dev;
+    /* A chain of it started beside the head's (JobSlotOverlap): the head
+     * is then never soft-stopped (MaybeStop). OvUnmarked: counted once in
+     * OverlapUnmarked. */
+    BOOLEAN Overlapped, OvUnmarked;
 } MW_SUBMISSION;
 
 /* One TDR as the job layer saw it (command.c, TdrSnap). Times in ms
@@ -412,6 +550,7 @@ typedef struct {
 #define MW_SUB_PRESENT  0x00000100u     /* carried a present (done on the CPU) */
 #define MW_SUB_PAGING   0x00000200u
 #define MW_SUB_NOPRIV   0x00000400u     /* no private data of ours */
+#define MW_SUB_REJECTED 0x00000800u     /* shape 1 submission to fault in order */
 typedef struct {
     ULONG Fence, Info;
     ULONG64 SubmitTick, DoneTick;
@@ -461,6 +600,11 @@ struct _MW_ADAPTER {
     volatile BOOLEAN Scaled;
     volatile UINT ScrW, ScrH, ScrHow;
     ULONG WinVir;
+    /* A padded primary is on the screen (HdmiHpd 3): the window's VIR is
+     * the primary's, and PadVirHome is what it was before, put back when
+     * the window returns to a framebuffer. PadVirMst: that window. */
+    BOOLEAN PadVir;
+    ULONG PadVirHome, PadVirMst, PadVirFlips;
     ULONG SclApplied, SclFlips;
     BOOLEAN SclResume;
     /* The committed path's content rotation in degrees, counter-clockwise:
@@ -473,6 +617,16 @@ struct _MW_ADAPTER {
     volatile ULONG RotDeg;
     BOOLEAN RotateFlips;
     ULONG RotFlipCopies, RotPresents;
+    /* An internal panel mounted at an angle (panelrot_calc.h): PanelUpright
+     * is the path rotation that shows it the right way up (0: no policy,
+     * all rotations offered as before), PanelFrom where that came from
+     * (MW_PR_FROM_*), PanelLock the PanelRotationLock setting, PanelSeen 1
+     * once Windows has committed upright (the PanelRotationSeen setting,
+     * kept across boots). PanelRefused counts VidPNs and smooth rotations
+     * refused for a rotation the panel does not offer now. */
+    UINT PanelUpright, PanelFrom, PanelLock;
+    volatile LONG PanelSeen;
+    volatile LONG PanelRefused;
 
     /* The backlight of a MIPI DSI panel (backlight.c): its PWM channel,
      * mapped from GPU0's second memory resource, which the firmware adds
@@ -499,6 +653,19 @@ struct _MW_ADAPTER {
     ULONG QHead;                /* ring; QHead is the one running */
     volatile ULONG QCount;
     BOOLEAN Running;            /* a job chain of Queue[QHead] is on the GPU */
+    /* JobSlotOverlap (slots_calc.h): a chain of the submission after the
+     * head, started on slot 1 while the head's last chain runs on slot 0.
+     * When the head completes, this chain becomes the head's (Running and
+     * the rest). Interrupt level, like the queue. */
+    BOOLEAN OvRunning, OvFlag, OvTimestamp;
+    BOOLEAN RunningOverlap;     /* the head's running chain was started as that chain */
+    ULONG OvSlot;
+    ULONG OvAs;                 /* shape 1: the address space it runs on, RunningAs of the head */
+    ULONG64 OvJobStart;         /* interrupt time it started */
+    ULONG64 OvStartTick;        /* MwTick at its start */
+    ULONG SlotOverlap;          /* the setting, MwOverlapMode; read with TimeSlice */
+    ULONG OverlapStarts, OverlapUnmarked, OverlapAborts;
+    MW_BUSY Busy;               /* time one chain or more, and two, were on the GPU */
     BOOLEAN NeedDpc;            /* a fence completed: queue the DPC */
     ULONG RunningSlot;
     ULONG64 JobStart;           /* interrupt time the running chain started */
@@ -547,27 +714,74 @@ struct _MW_ADAPTER {
      * thread the DPC copies as before. */
     /* Scan-out by the VOP2 through its IOMMU (scanout.c). */
 #define MW_SCAN_SLOTS 6
-#define MW_SCAN_SLOTS_MAX 10    /* HdmiExtend: two sources' primaries */
+#define MW_SCAN_SLOTS_DUAL 10   /* HdmiExtend: two sources' primaries */
+#define MW_SCAN_SLOTS_MAX 12    /* TripleDisplay: three sources', four each; twelve of the largest slot (64 MB) end at 0x40000000 */
+/* DirectFlip: slots of their own, after the primaries', for the shared
+ * surfaces the UMD marked MW_ALLOC_SCANOUT (an application's flip-model
+ * back buffers that DWM may flip to directly). As many as fit below
+ * 0x40000000, at most this. */
+#define MW_SCAN_SLOTS_DFLIP 8
     PUCHAR VopVa;
     PVOID ScanTables;
     PHYSICAL_ADDRESS ScanTablesPa;
     ULONG ScanTablesUsed, ScanTablesTotal, ScanSlotBytes;
-    struct _MW_ALLOCATION *ScanSlot[MW_SCAN_SLOTS_MAX];
-    ULONG ScanSlotCount;        /* MW_SCAN_SLOTS, or MW_SCAN_SLOTS_MAX with HdmiExtend */
+    struct _MW_ALLOCATION *ScanSlot[MW_SCAN_SLOTS_MAX + MW_SCAN_SLOTS_DFLIP];
+    ULONG ScanDfSlots;          /* DirectFlip's slots, at ScanSlot[ScanSlotCount] on; 0 without it */
+    ULONG ScanSlotCount;        /* MW_SCAN_SLOTS, MW_SCAN_SLOTS_DUAL with HdmiExtend, MW_SCAN_SLOTS_MAX with TripleDisplay */
     /* Source 0's window: its YRGB_MST register and its port's CFG_DONE.
      * Esmart0 on VP0 always, unless HdmiExtend has the panel on VP2 and
      * source 0 is the panel's (Esmart1). */
     ULONG Win0Mst, Win0Cfg;
+    /* The port the firmware lit the panel on (dual_calc.h MwPanelHomeOf):
+     * 0 VP0 (and every HDMI boot); 1 or 2 through Esmart1, when source
+     * 0's window starts as that one. PanelIfCtrl is the MIPI0_IF_CTRL it
+     * was read from, PanelHomeKnown that it was decided. */
+    ULONG PanelHome, PanelIfCtrl;
+    BOOLEAN PanelHomeKnown;
     BOOLEAN ScanReady, ScanPaging;
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
     ULONG ScanFlips, ScanMaps, ScanToFbs, ScanMismatch, ScanNoSlot, ScanFaults, ScanFaultAddr;
+    /* DirectFlip (the setting, read once at PASSIVE_LEVEL by MwDirectFlipOn):
+     * DXGK_DRIVERCAPS.SupportDirectFlip, the segment's DirectFlip flag,
+     * MW_ALLOC_SCANOUT surfaces entered in slots of their own, and the
+     * UMD told (MW_UMD_ADAPTER_INFO.DirectFlip). RbSwapMask: the Esmart
+     * windows (bit n Esmart n) whose REGION0_CTRL has RB_SWAP set, for an
+     * RGBA surface on them. Counters for the trace: surfaces entered,
+     * refused for want of a slot, flips to a non-primary, those in RGBA.
+     * DirectFlipParts (setting, read with DirectFlip, default 3): what
+     * dxgkrnl is told when DirectFlip is on, bit 0 SupportDirectFlip in the
+     * caps, bit 1 the segment's DirectFlip flag; 0 with DirectFlip off. */
+    BOOLEAN DirectFlip, DirectFlipRead;
+    ULONG DirectFlipParts;
+    volatile LONG RbSwapMask;
+    ULONG DfMaps, DfNoSlot, FlipsDirect, DfRgbaFlips;
+    /* DirectFlip (dflip_calc.h): source 0's window's allocation now and a
+     * frame ago (compared only), the flip/entry counter for DfStamp, and
+     * the trace: buffers entered at their first flip (late), slots given
+     * up, entries skipped at map for their size, direct flips scanned out
+     * by the copy thread after a late entry, direct flips copied and not
+     * copied (DirectFlipCopyMs apart), the setting, and the last refusal
+     * (MW_DF_WHY_*) with the last refused direct flip's layout. */
+    struct _MW_ALLOCATION *volatile WinAlloc, *volatile WinAllocPrev;
+    volatile LONG DfStampSeq;
+    ULONG DfLateMaps, DfEvicts, DfSkipSize, DfLateFlips, DfCopies, DfCopyDrops, DfCopyMs;
+    ULONG DfMapWhy, DfFlipWhy, DfFlipFlags, DfFlipWH, DfFlipPitch;
+    ULONG64 DfCopyTick;
     /* The ScanOut setting as read at the start (on unless it is 0), scan-out
      * to be turned on again when the adapter is back in D0, IOMMU faults
      * that turned it off (MwScanCheck), and the last primary refused for
      * its size, to compare with the framebuffer's. */
     BOOLEAN ScanSetting, ScanResume;
     ULONG ScanAutoOff;
+    /* ScanFaultRetry (scanout.c MwScanRetry, dual_calc.h MwScanRetryDue):
+     * its seconds (0 never), the retries made, whether the last turn-off was
+     * MwScanCheck's, and the interrupt time of that turn-off or of the last
+     * fault acknowledged since. AutoOffLogged and RetriesLogged: what the
+     * copy thread last wrote to the registry. */
+    ULONG ScanRetrySec, ScanRetries, ScanRetriesLogged, ScanAutoOffLogged;
+    volatile LONG ScanRetryArmed;
+    volatile LONG64 ScanFaultTick;
     ULONG ScanLastW, ScanLastH, ScanLastPitch;
     /* Which way each flip went (MwSetVidPnSourceAddress): scanned out there,
      * or left to the copy, and why (MwScanWhy). */
@@ -624,7 +838,8 @@ struct _MW_ADAPTER {
     volatile ULONG GpuClkThermalDrops, GpuClkThermalRestores;
     /* The clock switch (gpuclk_calc.h): a change asked for is written
      * between two job chains (MwGpuClkBetweenChains, from Kick) or at once
-     * when none runs, never under a running chain. ClkPending is the
+     * when none runs, never under a running chain (on either slot: with
+     * JobSlotOverlap no second chain starts while a change waits). ClkPending is the
      * register's low byte | MW_CLK_PENDING, or 0. All at the interrupt's
      * level (synchronised). */
     volatile ULONG ClkPending;
@@ -696,6 +911,15 @@ struct _MW_ADAPTER {
      * state, and nothing has to be set up in AddDevice. */
     volatile LONG64 MemBytes, MemPeakBytes, MemResidentBytes;
     volatile LONG MemCount, MemResidentCount, MemCreates, MemDestroys, MemCreateFails, MemNoSlot;
+    volatile LONG MemOnDemand;  /* allocations made CpuVisibleOnDemand */
+    volatile LONG EscapeReads;          /* MW_ESCAPE_READ copies made */
+    volatile LONG64 EscapeReadBytes;    /* and the bytes they copied */
+    ULONG AllocOnDemand;        /* registry: 0 as the UMD asks, 1 every plain buffer, 2 never */
+    ULONG64 SegmentBytes;       /* registry SegmentMB, clamped; 0 until read (MwSegmentSize) */
+    /* Children (monitors) by UID bit, as MwSetPowerState last set them: in
+     * D0, or out of it. The display is off when none is on and one is off
+     * (hpd.c DpPoll skips its AUX check then). */
+    volatile LONG ChildOnMask, ChildOffMask;
     MW_MEM_SLOT MemProc[MW_MEM_PROCS];
 
     /* Preemption (command.c), setting TimeSlice: the least a chain runs, in
@@ -708,7 +932,46 @@ struct _MW_ADAPTER {
     BOOLEAN StopAsked;          /* a soft-stop was written for the running chain */
     BOOLEAN StopSlowSeen;
     BOOLEAN RunningFlag;        /* JOB_CHAIN_FLAG of the running chain */
+    BOOLEAN RunningTimestamp;   /* the running chain holds a Ts reference */
+    MW_TS_STATE Ts;             /* timestamp counter and its measured rate (timestamp.h) */
     MW_CONTEXT *RunningCtx;
+    MW_AS_POOL AddressSpaces;    /* IRQ lock, AS0 belongs to the physical path */
+    ULONG RunningAs;
+    volatile ULONG BindingAs;    /* nonzero while an idle AS is being programmed */
+    ULONG BindingStep;
+    ULONG64 BindingRoot, BindingTick;
+    const MW_PROCESS *BindingOwner;
+    BOOLEAN AsResetRequired;
+    /* B1: copy-node packets held, not failed (wddm2x.c CopyHold). Reset:
+     * a paging flush left stale translations reachable, so a GPU reset
+     * ends it; Bad: a packet this driver cannot carry out, ended only by
+     * node 1's TDR (MwResetEngine) or an adapter reset. IRQ lock. */
+    BOOLEAN CopyHeld, CopyHeldReset, CopyHeldBad;
+    ULONG CopyHeldFence;        /* the newest held copy-node fence */
+    ULONG CopyHolds;            /* holds begun */
+    ULONG PhysicalRefused;      /* contexts refused for Wddm2VirtualOnly */
+    ULONG VirtualRefused;       /* virtual contexts refused: no MW_VCONTEXT_CREATE */
+    ULONG VirtualRefusedFlags;  /* the last one's D3DDDI_CREATECONTEXTFLAGS */
+    ULONG VirtFaults;           /* submissions answered DMA_PAGE_FAULTED (VirtualFault) */
+    ULONG AsHealed;             /* quarantined address-space slots taken back into use */
+    ULONG VirtFaultStatus;      /* the last one's status */
+    ULONG SkipDstNone, SkipDstPages, SkipSrcPages;  /* PresentSkips by cause: no destination allocation, its or the source's pages unknown */
+    /* GpuMmu: counts UPDATE_PAGE_TABLE operations. The Mali keeps walk
+     * results, also of entries that were not valid, so a slot that stays
+     * bound must be flushed after its tables gained entries: VidMm asks
+     * for a flush only when entries go (FLUSH_TLB). Without it a job that
+     * used a buffer mapped moments before could fault on it (dwm,
+     * SearchHost, Vita 2026-12-14). */
+    volatile LONG64 PtGen;
+    ULONG64 BindingGen;         /* PtGen when the bind in progress began */
+    ULONG PtFlushes;            /* such flushes */
+    ULONG FaultRec[10];         /* the last faulted virtual job (command.c), for Wd_Flt* */
+    ULONG LastPresentShape;     /* GpuMmu: NumSrc | NumDst << 8 | dst segment << 16 | (src handle ? 1 : 0) << 24 | (dst handle ? 2 : 0) << 24 */
+    volatile LONG PteAddressUnits; /* independently checked against a backing MDL or the RAM map */
+    MW_RAM_RANGE Ram[MW_RAM_RANGES];    /* shape 1: the RAM map, from StartDevice */
+    ULONG RamRanges;
+    volatile LONG PteRamVotes;          /* leaves that read as RAM in MW_PTE_UNITS */
+    volatile LONG PteRamOther;          /* leaves that read as RAM in neither unit */
     ULONG PreemptFence;
     ULONG ResetGen;
     ULONG64 PreemptTick;        /* performance counter at the request */
@@ -837,6 +1100,7 @@ static __inline void MwTickAdd(ULONG64 *Sum, ULONG64 *Max, ULONG64 Since)
 
 /* ---- trace: Seen_<ddi>, Fail_<ddi> in the device's registry key ---- */
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value);
+void MwLogBytes(MW_ADAPTER *A, PCWSTR Name, const VOID *Data, ULONG Size);
 void MwLogHook(void *Owner, PCWSTR Name, ULONG Value);
 NTSTATUS MwRet(MW_ADAPTER *A, PCWSTR Name, NTSTATUS St);
 void MwEnter(MW_ADAPTER *A, PCWSTR Name);
@@ -881,6 +1145,11 @@ DXGKDDI_CLOSEALLOCATION MwCloseAllocation;
 DXGKDDI_BUILDPAGINGBUFFER MwBuildPagingBuffer;
 NTSTATUS MwQuerySegment(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
 NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_ALLOC_INFO_DATA *D);
+NTSTATUS MwEscapeRead(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_READ_DATA *D);
+NTSTATUS MwEscapeTimestamp(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc);
+void MwTimestampStart(MW_ADAPTER *A);  /* StartDevice, with the GPU up */
+ULONG64 MwTimestampInfo(MW_ADAPTER *A, ULONG64 *Cycles);  /* GPU-info snapshot and rate */
+void MwTimestampStop(MW_ADAPTER *A);   /* adapter stop, before StopGpu */
 void MwEscapeMemory(MW_ADAPTER *A, MW_ESCAPE_MEMORY_DATA *D);
 
 /* command.c: devices, contexts, render, submission, fences */
@@ -895,6 +1164,12 @@ DXGKDDI_PATCH MwPatch;
 DXGKDDI_SUBMITCOMMAND MwSubmitCommand;
 DXGKDDI_PREEMPTCOMMAND MwPreemptCommand;
 DXGKDDI_QUERYCURRENTFENCE MwQueryCurrentFence;
+void MwCancelVirtualBind(MW_ADAPTER *A);
+void MwAbortVirtualRunning(MW_ADAPTER *A, ULONG As);
+void MwCopyHoldAfterReset(MW_ADAPTER *A, BOOLEAN Adapter);
+BOOLEAN MwCopyHoldAbort(MW_ADAPTER *A, ULONG *LastAborted);
+NTSTATUS MwQueueVirtual(MW_ADAPTER *A, MW_CONTEXT *Ctx, ULONG Fence,
+                        const MW_COMMAND *Commands, UINT Count, BOOLEAN Rejected);
 DXGKDDI_RESETFROMTIMEOUT MwResetFromTimeout;
 DXGKDDI_RESTARTFROMTIMEOUT MwRestartFromTimeout;
 DXGKDDI_COLLECTDBGINFO MwCollectDbgInfo;
@@ -907,6 +1182,7 @@ DXGKDDI_CONTROLINTERRUPT MwControlInterrupt;
 DXGKDDI_GETSCANLINE MwGetScanLine;
 BOOLEAN MwJobInterrupt(MW_ADAPTER *A);    /* from the ISR, at DIRQL */
 ULONG MwSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Default);
+ULONG64 MwSegmentSize(MW_ADAPTER *A);
 /* adapter.c: the GPU's temperature (hotter TSADC channel, 0 = no reading)
  * and clock (Hz, 0 = not known) now; pcw.c: the "RK3576 GPU" counters. */
 int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC);
@@ -917,6 +1193,8 @@ void MwPcwAttach(MW_ADAPTER *A);
 void MwPcwDetach(MW_ADAPTER *A);
 void MwGpuClkFallback(MW_ADAPTER *A);
 void MwGpuClkBetweenChains(MW_ADAPTER *A);
+/* A job chain on the GPU, on either slot (JobSlotOverlap). */
+#define MwChainsRunning(A) ((A)->Running || (A)->OvRunning)
 void MwGpuClkResetFault(MW_ADAPTER *A);
 void MwTdrLogQueue(MW_ADAPTER *A);
 #define MW_CLK_PENDING 0x80000000u
@@ -953,16 +1231,33 @@ BOOLEAN MwHpdFbEnter(MW_ADAPTER *A);
 void MwHpdFbLeave(MW_ADAPTER *A);
 ULONG MwScanWhy(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanCheck(MW_ADAPTER *A);
+void MwScanRetry(MW_ADAPTER *A);
 void MwScanPower(MW_ADAPTER *A, BOOLEAN On);
 ULONG MwScanMmuStatus(MW_ADAPTER *A, ULONG Which, ULONG *FaultAddr);
 BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
-/* scanout.c, HdmiExtend's source 1 */
-ULONG MwScan2Why(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
-BOOLEAN MwScan2Flip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
-void MwScan2ToFb(MW_ADAPTER *A);
+/* scanout.c, HdmiExtend's source 1 and TripleDisplay's source 2 (S) */
+ULONG MwScan2Why(MW_ADAPTER *A, const MW_SRC2 *S, struct _MW_ALLOCATION *P);
+BOOLEAN MwScan2Flip(MW_ADAPTER *A, MW_SRC2 *S, struct _MW_ALLOCATION *P);
+void MwScanSrcToFb(MW_ADAPTER *A, MW_SRC2 *S);
+void MwScan2ToFb(MW_ADAPTER *A);        /* both of them */
 void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa);
+ULONG MwPanelHomeDetect(MW_ADAPTER *A, PUCHAR Vop);
 UINT MwFlipDegrees(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages);
+BOOLEAN MwDirectFlipOn(MW_ADAPTER *A);   /* the DirectFlip setting; first call at PASSIVE_LEVEL */
+/* DirectFlip (scanout.c, dflip_calc.h): an application's buffer the KMD
+ * may scan out; its slot entered at a flip (PASSIVE_LEVEL, CopyLock held,
+ * not MmuLock); the window put on it, synchronized with flips, if it is
+ * still the latest flip of its source (S NULL: source 0); the stamp of a
+ * flip to it; why the last flip to it could not be scanned out. */
+BOOLEAN MwDfSurface(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+void MwScanLateMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+BOOLEAN MwDfShow(MW_ADAPTER *A, MW_SRC2 *S, struct _MW_ALLOCATION *P, LONG Seq);
+void MwDfFlipNote(MW_ADAPTER *A, struct _MW_ALLOCATION *P, ULONG Why);
+BOOLEAN MwSyncRun(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);   /* command.c */
+#define MW_DFLIP_PART_CAPS    1u   /* DirectFlipParts bit 0: DXGK_DRIVERCAPS.SupportDirectFlip */
+#define MW_DFLIP_PART_SEGMENT 2u   /* bit 1: the segment's DirectFlip flag */
+BOOLEAN MwDirectFlipPart(MW_ADAPTER *A, ULONG Part);
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
@@ -976,7 +1271,9 @@ void MwCommandStop(MW_ADAPTER *A);
 void MwCommandFree(MW_ADAPTER *A);     /* RemoveDevice: the vsync timer */
 void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
-NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */
+NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D, ULONG Size);   /* PASSIVE; the queue's part */
+/* A version 1 caller's MW_ESCAPE_PERF_DATA ends before BusyTicks. */
+#define MW_PERF_V1_SIZE ((ULONG)FIELD_OFFSET(MW_ESCAPE_PERF_DATA, BusyTicks))
 
 /* hdmi.c: the RK3576 HDMI hardware, ported from edk2-rk3576 */
 NTSTATUS MwHdmiMap(MW_ADAPTER *A);
@@ -987,16 +1284,29 @@ NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
 ULONG MwHdmiScrambleCheck(MW_ADAPTER *A);  /* hdmi.c: 0 fine, 1 lost, 2 lost and written again */
 NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
+void MwHdmiPanelDclk(MW_ADAPTER *A, ULONG Div);
+void MwHdmiPanelRegDump(MW_ADAPTER *A);
+void MwDpRegDump(MW_ADAPTER *A);
 NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN FromVp0);
 void MwHdmiVp2Park(MW_ADAPTER *A);
+void MwHdmiVp0Statics(MW_ADAPTER *A);
+BOOLEAN MwHdmiPanelOnVpll(MW_ADAPTER *A);
+void MwHdmiPanelLayerSel(MW_ADAPTER *A);
+ULONG MwHdmiPllKhz(MW_ADAPTER *A, ULONG Which);
 /* dp.c (UsbcDp) */
 BOOLEAN MwDpStart(MW_ADAPTER *A);
 BOOLEAN MwDpReadEdid(MW_ADAPTER *A);
 BOOLEAN MwDpSinkThere(MW_ADAPTER *A);
+BOOLEAN MwDpFwRead(MW_ADAPTER *A, MW_DP_FW_STATE *S);
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 void MwDpPark(MW_ADAPTER *A);
 void MwDpUnmap(MW_ADAPTER *A);
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
+/* audjack.c: HDMI audio presence for csaudiork3x (HdmiAudioJack) */
+void MwAudJackStart(MW_ADAPTER *A);
+void MwAudJackPoll(MW_ADAPTER *A);
+void MwAudJackDpUnplug(MW_ADAPTER *A);
+void MwAudJackStop(MW_ADAPTER *A);
 
 /* hpd.c: hot-plug as Windows sees it */
 void MwHpdSettings(MW_ADAPTER *A);
@@ -1011,15 +1321,28 @@ NTSTATUS MwHpdIsSupportedVidPn(MW_ADAPTER *A, DXGKARG_ISSUPPORTEDVIDPN *Arg);
 NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *Arg);
 NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg);
 NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg);
-/* hpd.c, HdmiExtend's source 1 (display.c, command.c, memory.c) */
+/* hpd.c, HdmiExtend's source 1 and TripleDisplay's source 2 (display.c,
+ * command.c, memory.c) */
 NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg);
-NTSTATUS MwDualVisibility(MW_ADAPTER *A, BOOLEAN Visible);
+NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible);
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
-void MwDualCopy(MW_ADAPTER *A);
+void MwDualCopy(MW_ADAPTER *A, MW_SRC2 *S);
 static __inline BOOLEAN MwDualOn(const MW_ADAPTER *A)
 {
     return A->Hdmi.Extend;
 }
+/* How many VidPN sources there are: 1, 2 with HdmiExtend or UsbcDp, 3
+ * with TripleDisplay. */
+static __inline ULONG MwSrcCount(const MW_ADAPTER *A)
+{
+    return A->Hdmi.Triple ? 3u : A->Hdmi.Extend ? 2u : 1u;
+}
+/* Source Src's state, for Src 1 and 2 (source 0 is the adapter's own). */
+static __inline MW_SRC2 *MwSrcN(MW_ADAPTER *A, ULONG Src)
+{
+    return Src == 2 ? &A->Hdmi.S3 : &A->Hdmi.S2;
+}
 /* display.c's, for hpd.c */
 UINT MwPathDegrees(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);
+UINT MwPanelRotMask(MW_ADAPTER *A);     /* the rotations offered now, panelrot_calc.h */
 void MwSetRotation(MW_ADAPTER *A, UINT Deg, PCWSTR Why);

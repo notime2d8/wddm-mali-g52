@@ -61,6 +61,21 @@ MW_ROT_INLINE void MwRotPoint(unsigned Deg, unsigned W, unsigned H, long X, long
     }
 }
 
+/* The other way: the logical pixel a framebuffer pixel shows. This is the
+ * mapping for anything that arrives in the panel's own coordinates, such as
+ * a touch digitizer mounted with the panel: Windows maps its reports to the
+ * desktop by the inverse of the path's rotation, as here, as long as the
+ * digitizer reports the panel's native orientation. */
+MW_ROT_INLINE void MwRotUnpoint(unsigned Deg, unsigned W, unsigned H, long C, long R, long *X, long *Y)
+{
+    switch (Deg) {
+    case 90:  *X = (long)H - 1 - R;   *Y = C;                 break;
+    case 180: *X = (long)W - 1 - C;   *Y = (long)H - 1 - R;   break;
+    case 270: *X = R;                 *Y = (long)W - 1 - C;   break;
+    default:  *X = C;                 *Y = R;                 break;
+    }
+}
+
 /* A logical rectangle's place in the framebuffer: the same pixels, as a
  * framebuffer rectangle. */
 MW_ROT_INLINE MW_ROT_RECT MwRotRect(unsigned Deg, unsigned W, unsigned H, const MW_ROT_RECT *L)

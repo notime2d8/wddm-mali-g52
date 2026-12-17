@@ -569,7 +569,7 @@ static void test_scrambling(void)
     CHECK(MwRopllFor(3979800, &c) && c.Sdiv == 1, "ROPLL for 1440p100 (sdiv %u)", c.Sdiv);
     CHECK(MwRopllFor(5940000, &c) && c.Mdiv == 124, "ROPLL for 4K60 from the table");
     {
-        MW_TIMING t = { 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 97, 0 };
+        MW_TIMING t = { 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 97, 0, 0 };
         CHECK(MwTimingUsable(&t, 3840 * 2160) && MwHdmiScrambled(&t), "4K60 usable and scrambled");
         CHECK(!MwTimingUsable(&t, 2560 * 1600), "4K60 needs HdmiMaxPixels for 3840x2160");
         t.Clock = 600001;
@@ -577,8 +577,546 @@ static void test_scrambling(void)
     }
 }
 
+/* A 4K TV like the Hisense of December 10, 2026 (its EDID is not known;
+ * the trace said 25 modes, the first 3840x2160 at 30 Hz, 297 MHz):
+ * preferred 4K30 and 1080p60 as detailed timings, SVDs 95, 94, 93, 16, 31,
+ * 4, 19, 1, 3, an HDMI VSDB with Max_TMDS_Clock 300 MHz and an HF-VSDB with
+ * SCDC_Present. Enhanced (the input's "HDMI 2.0 enhanced" format): SVDs 97
+ * and 96 too, a 4:2:0 Capability Map for both, Max_TMDS_Character_Rate
+ * 600 MHz. Standard (as shipped): 4K50 and 4K60 only in a 4:2:0 Video
+ * Data Block, Max_TMDS_Character_Rate 340 MHz. */
+static unsigned make_tv(unsigned char *e, int enhanced)
+{
+    unsigned o;
+    memset(e, 0, 256);
+    e[0] = 0x00; memset(e + 1, 0xFF, 6); e[7] = 0x00;
+    e[18] = 1; e[19] = 3;
+    e[35] = 0x21;
+    for (int i = 38; i < 54; i++)
+        e[i] = 1;
+    put_dtd(e + 54, 297000, 3840, 176, 88, 560, 2160, 8, 10, 90, 1, 1);    /* VIC 95 */
+    put_dtd(e + 72, 148500, 1920, 88, 44, 280, 1080, 4, 5, 45, 1, 1);      /* VIC 16 */
+    e[126] = 1;
+    checksum(e);
+    {
+        unsigned char *x = e + 128;
+        static const unsigned char svd[] = { 95, 94, 93, 0x80 | 16, 31, 4, 19, 1, 3 };
+        o = 4;
+        x[0] = 0x02; x[1] = 3; x[3] = 0x40;
+        x[o++] = (unsigned char)((2 << 5) | (sizeof(svd) + (enhanced ? 2 : 0)));
+        for (unsigned i = 0; i < sizeof(svd); i++)
+            x[o++] = svd[i];
+        if (enhanced) {
+            x[o++] = 97;                /* SVD index 9 */
+            x[o++] = 96;                /* 10 */
+        }
+        x[o++] = (3 << 5) | 7;          /* HDMI VSDB, Max_TMDS_Clock 300 MHz */
+        x[o++] = 0x03; x[o++] = 0x0C; x[o++] = 0x00; x[o++] = 0x10; x[o++] = 0x00; x[o++] = 0x00; x[o++] = 60;
+        x[o++] = (3 << 5) | 7;          /* HF-VSDB */
+        x[o++] = 0xD8; x[o++] = 0x5D; x[o++] = 0xC4; x[o++] = 0x01;
+        x[o++] = enhanced ? 120 : 68;   /* 600 or 340 MHz */
+        x[o++] = 0x80;                  /* SCDC_Present */
+        x[o++] = 0x00;
+        if (enhanced) {
+            x[o++] = (7 << 5) | 3;      /* Y420CMDB: SVDs 9 and 10 */
+            x[o++] = 0x0F; x[o++] = 0x00; x[o++] = 0x06;
+        } else {
+            x[o++] = (7 << 5) | 3;      /* Y420VDB: 97, 96 */
+            x[o++] = 0x0E; x[o++] = 97; x[o++] = 96;
+        }
+        x[2] = (unsigned char)o;
+        checksum(x);
+    }
+    return 256;
+}
+
+static unsigned find_fmt(const MW_TIMING *m, unsigned n, unsigned w, unsigned h, unsigned lo, unsigned hi, int y420)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (m[i].HDisplay == w && m[i].VDisplay == h && MwTimingMilliHz(&m[i]) >= lo &&
+            MwTimingMilliHz(&m[i]) <= hi && m[i].Yuv420 == y420)
+            return i;
+    return n;
+}
+
+static void test_yuv420(void)
+{
+    unsigned char e[256];
+    MW_TIMING m[48], c[48], t;
+    MW_SINK s;
+    MW_VP_REGS r;
+    MW_ROPLL pll;
+    unsigned n, i, w[5];
+    const int all = MW_MODES_SCRAMBLE | MW_MODES_Y420;
+
+    /* Standard format: what the device showed (before HdmiYuv420): 4K
+     * only at 30, 25 and 24 Hz, 4K30 the default; no 4K60 at all. */
+    make_tv(e, 0);
+    MwEdidSink(e, 256, &s);
+    CHECK(s.Scdc && s.HfMaxKhz == 340000 && s.Y420Only == 2 && s.Y420Cmdb == 0, "standard TV sink %u %u %u %u",
+          s.Scdc, s.HfMaxKhz, s.Y420Only, s.Y420Cmdb);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_SCRAMBLE);
+    CHECK(!has_mode(m, n, 3840, 2160, 49000, 61000), "no 4K50/60 without 4:2:0 (%u modes)", n);
+    memcpy(c, m, sizeof(m));
+    MwHdmiDefaultFirst(c, n);
+    CHECK(c[0].HDisplay == 3840 && c[0].Clock == 297000 && MwTimingMilliHz(&c[0]) == 30000,
+          "default 4K30 as on the device: %ux%u %u", c[0].HDisplay, c[0].VDisplay, c[0].Clock);
+
+    /* With 4:2:0: 4K60, 59.94 and 50 at 297 MHz TMDS, after 4K30. */
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    printf("standard TV:");
+    for (i = 0; i < n; i++)
+        printf(" %ux%u@%u.%02u%s", m[i].HDisplay, m[i].VDisplay, MwTimingMilliHz(&m[i]) / 1000,
+               MwTimingMilliHz(&m[i]) % 1000 / 10, m[i].Yuv420 ? "(420)" : "");
+    printf("\n");
+    i = find_fmt(m, n, 3840, 2160, 59990, 60010, 1);
+    CHECK(i < n && m[i].Clock == 594000 && MwTmdsKhz(&m[i]) == 297000 && m[i].Vic == 97 && !MwHdmiScrambled(&m[i]),
+          "4K60 4:2:0, VIC 97, 297 MHz TMDS, not scrambled");
+    CHECK(find_fmt(m, n, 3840, 2160, 59930, 59950, 1) < n && find_fmt(m, n, 3840, 2160, 49990, 50010, 1) < n,
+          "4K59.94 and 4K50 4:2:0");
+    CHECK(find_fmt(m, n, 3840, 2160, 59000, 61000, 0) == n, "no 4K60 RGB");
+    CHECK(find_fmt(m, n, 3840, 2160, 29990, 30010, 0) < n, "4K30 RGB stays");
+    for (i = 0; i < n; i++) {
+        CHECK(MwTimingUsable(&m[i], 3840 * 2160) && MwTmdsKhz(&m[i]) <= 300000, "mode %u usable, within 300 MHz", i);
+        CHECK(!m[i].Yuv420 || m[i].Vic != 0, "4:2:0 only for CTA VICs");
+        for (unsigned j = 0; j < i; j++)
+            CHECK(!MwTimingSameMode(&m[i], &m[j]), "modes %u and %u the same", i, j);
+    }
+    /* HdmiYuv420 1: offered, never the default; 2: the default. */
+    memcpy(c, m, sizeof(m));
+    MwHdmiDefaultFirstEx(c, n, 0);
+    CHECK(!c[0].Yuv420 && c[0].HDisplay == 3840 && MwTimingMilliHz(&c[0]) == 30000, "HdmiYuv420 1: 4K30 first");
+    memcpy(c, m, sizeof(m));
+    MwHdmiDefaultFirstEx(c, n, 1);
+    CHECK(c[0].Yuv420 && c[0].HDisplay == 3840 && MwTimingMilliHz(&c[0]) == 60000, "HdmiYuv420 2: 4K60 4:2:0 first");
+    /* Only 4:2:0 modes and not allowed: the first stays first. */
+    memset(&t, 0, sizeof(t));
+    t = m[find_fmt(m, n, 3840, 2160, 59990, 60010, 1)];
+    CHECK(MwHdmiDefaultIndexEx(&t, 1, 0) == 0, "one mode");
+
+    /* Enhanced format: 4K60 RGB at 594 MHz, scrambled; not 4:2:0. */
+    make_tv(e, 1);
+    MwEdidSink(e, 256, &s);
+    CHECK(s.HfMaxKhz == 600000 && s.Y420Only == 0 && s.Y420Cmdb == 1, "enhanced TV sink");
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    i = find_fmt(m, n, 3840, 2160, 59990, 60010, 0);
+    CHECK(i < n && m[i].Clock == 594000 && MwHdmiScrambled(&m[i]), "4K60 RGB scrambled");
+    CHECK(find_fmt(m, n, 3840, 2160, 59000, 61000, 1) == n, "no 4:2:0 when RGB fits");
+    memcpy(c, m, sizeof(m));
+    MwHdmiDefaultFirst(c, n);
+    CHECK(!c[0].Yuv420 && c[0].Clock == 594000, "enhanced: 4K60 RGB the default");
+    /* HdmiScrambling 0: the Capability Map gives 4K60 as 4:2:0 instead. */
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_Y420);
+    CHECK(find_fmt(m, n, 3840, 2160, 59990, 60010, 1) < n && find_fmt(m, n, 3840, 2160, 59990, 60010, 0) == n,
+          "no scrambling: 4K60 4:2:0 from the Capability Map");
+    CHECK(find_fmt(m, n, 1920, 1080, 59990, 60010, 0) < n && find_fmt(m, n, 1920, 1080, 59990, 60010, 1) == n,
+          "1080p60 RGB, never 4:2:0");
+    /* The map's bits count SVDs: a map for SVD 0 only (4K30) changes nothing. */
+    e[128 + e[128 + 2] - 1] = 0x01;
+    checksum(e + 128);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_Y420);
+    CHECK(find_fmt(m, n, 3840, 2160, 59000, 61000, 1) == n && find_fmt(m, n, 3840, 2160, 29990, 30010, 0) < n,
+          "Capability Map bit 0: only VIC 95, which fits as RGB");
+    /* A map with no bitmap covers every SVD. */
+    make_tv(e, 1);
+    {
+        unsigned char *x = e + 128;
+        unsigned end = x[2];
+        x[end - 4] = (7 << 5) | 1;      /* the CMDB: tag and extended tag only */
+        x[end - 1] = 0;                 /* a zero-length padding byte would be a block: drop it */
+        x[2] = (unsigned char)(end - 1);
+        checksum(x);
+    }
+    MwEdidSink(e, 256, &s);
+    CHECK(s.Y420Cmdb == 2, "empty Capability Map: all (%u)", s.Y420Cmdb);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_Y420);
+    CHECK(find_fmt(m, n, 3840, 2160, 59990, 60010, 1) < n, "empty map: 4K60 4:2:0");
+
+    /* VP0 for 4K60 4:2:0 (mainline rk3576_set_intf_mux): OUT_MODE 14,
+     * POST_DSP_OUT_R2Y, PRE_DITHER_DOWN; IF_CTRL with DCLK_SEL_OUT;
+     * CLK_CTRL OUT_DIV 1, CORE_DIV 0. The timing words as RGB's. */
+    make_tv(e, 0);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    t = m[find_fmt(m, n, 3840, 2160, 59990, 60010, 1)];
+    MwVpRegs(&t, 0, &r);
+    CHECK(r.Yuv420 == 1 && r.DspCtrl == 0x0001800E, "4:2:0 DSP_CTRL 0x%08x", r.DspCtrl);
+    CHECK(r.IfCtrl == 0x80200033, "4:2:0 HDMI0_IF_CTRL 0x%08x", r.IfCtrl);
+    CHECK(r.ClkCtrl == 4, "4:2:0 VP0_CLK_CTRL %u", r.ClkCtrl);
+    CHECK(r.HTotalHsEnd == (4400u << 16 | 88) && r.HActStEnd == (384u << 16 | 4224), "4:2:0 timing 0x%08x 0x%08x",
+          r.HTotalHsEnd, r.HActStEnd);
+    t.Yuv420 = 0;
+    MwVpRegs(&t, 0, &r);
+    CHECK(r.Yuv420 == 0 && r.DspCtrl == 15 && r.IfCtrl == 0x80000033 && r.ClkCtrl == 1, "4K60 RGB as ever");
+    t.Yuv420 = 1;
+    MwVpRegsPort(&t, 1, 0, &r);
+    CHECK(r.Yuv420 == 0 && r.DspCtrl == 0, "never on DSI");
+    MwVpRegsPort(&t, 0, 2, &r);
+    CHECK(r.Yuv420 == 0, "never off VP0");
+    CHECK(MW_VP_BG_YUV_BLACK == 0x20010200u && MW_GRF_COLOR_YUV420 == 0x30u, "background and GRF values");
+    /* The PHY at 297 MHz (the table's 4K30 entry), CTS from the TMDS rate. */
+    t.Yuv420 = 1;
+    CHECK(MwRopllFor(MwTmdsKhz(&t) * 10, &pll) && pll.Mdiv == 124 && pll.Sdiv == 1, "ROPLL 2970000");
+    CHECK(MwAudioCts(MwTmdsKhz(&t)) == 297000, "CTS 297000");
+    /* AVI: Y = 3, C = BT.709, VIC 97, no Q even for a QS sink. */
+    MwAviInfoframe(&t, 97, 1, w);
+    CHECK(w[1] == 0x00A870F6 && w[2] == 97, "4:2:0 AVI 0x%08x 0x%08x", w[1], w[2]);
+    /* The same timing in RGB and 4:2:0 is not the same wire (a mode set). */
+    c[0] = t;
+    c[0].Yuv420 = 0;
+    CHECK(!MwTimingEqual(&t, &c[0]) && MwTimingSameMode(&t, &c[0]), "RGB and 4:2:0 differ on the wire");
+
+    /* 4096x2160 at 60 Hz (VIC 102) and the 64:27 VICs. */
+    MwCeaTiming(&MwCeaModes[0], &t);
+    for (i = 0; i < sizeof(MwCeaModes) / sizeof(MwCeaModes[0]); i++)
+        if (MwCeaModes[i].Vic == 102)
+            MwCeaTiming(&MwCeaModes[i], &t);
+    CHECK(t.Vic == 102 && MwTimingMilliHz(&t) == 60000 && MwHdmiScrambled(&t), "VIC 102 4096x2160@60 scrambled");
+    CHECK(!MwTimingUsable(&t, 3840 * 2160) && MwTimingUsable(&t, 4096 * 2160), "VIC 102 only with HdmiMaxPixels");
+    {
+        MW_EDID_LIMITS l;
+        unsigned k = 0;
+        MwEdidLimitsHf(NULL, 0, &l, 1);
+        l.MaxClock = 600000;
+        MwCeaAdd(c, &k, 48, 107, 3840 * 2160, &l, 0);
+        CHECK(k == 1 && c[0].HDisplay == 3840 && c[0].Vic == 97 && c[0].Clock == 594000, "VIC 107 is 97's timing");
+    }
+}
+
+/* ---- what Windows lists (MwEdidForWindows, hpd.c's mode sets) ----
+ *
+ * A model of the path from the driver's list to Settings > Display >
+ * Advanced display: the target mode set for the pinned source size
+ * (hpd.c AddTargetModes), the monitor source mode set (RecommendMonitorModes
+ * adds every list entry), and the EDID Windows reads (QueryDeviceDescriptor)
+ * read the way a monitor stack that knows nothing of 4:2:0 reads it: the
+ * range limits descriptor's pixel clock and rates, and only ordinary Video
+ * Data Blocks. Which of these Windows applies is not known (the device
+ * showed only that 4K50/60 4:2:0 never got listed); the EDID Windows gets
+ * must pass both. Not the VSDB's Max_TMDS_Clock: Windows listed the AOC's
+ * 398 MHz 2560x1440@100 under a VSDB of 340 MHz (TaishanPi 3M). */
+typedef struct {
+    unsigned RangeClk, RangeMaxV, RangeMaxH;            /* kHz, Hz, kHz; 0 none */
+    unsigned char Vic[128];                              /* VICs in ordinary Video Data Blocks */
+    unsigned char Y420Vic[128];                          /* VICs only in 4:2:0 Video Data Blocks */
+} WIN_VIEW;
+
+static void win_view(const unsigned char *e, unsigned len, WIN_VIEW *v)
+{
+    memset(v, 0, sizeof(*v));
+    for (unsigned o = 54; o + 18 <= 126; o += 18)
+        if (e[o] == 0 && e[o + 1] == 0 && e[o + 2] == 0 && e[o + 3] == 0xFD) {
+            v->RangeMaxV = e[o + 6];
+            v->RangeMaxH = e[o + 8];
+            v->RangeClk = e[o + 9] * 10000u;
+        }
+    for (unsigned b = 1; (b + 1) * 128 <= len; b++) {
+        const unsigned char *x = e + b * 128;
+        unsigned end = x[2];
+        if (x[0] != 2)
+            continue;
+        for (unsigned off = 4; off < end;) {
+            const unsigned char *d = x + off;
+            unsigned l = 1u + (d[0] & 0x1F), tag = d[0] >> 5;
+            if (tag == 2)
+                for (unsigned k = 1; k < l; k++)
+                    v->Vic[MwSvdVic(d[k]) & 0x7F] = 1;
+            if (tag == 7 && d[1] == 0x0E)
+                for (unsigned k = 2; k < l; k++)
+                    v->Y420Vic[MwSvdVic(d[k]) & 0x7F] = 1;
+            off += l;
+        }
+    }
+}
+
+static int win_admits(const WIN_VIEW *v, const MW_TIMING *t)
+{
+    unsigned hz = (MwTimingMilliHz(t) + 500) / 1000, hk = (t->Clock + t->HTotal / 2) / t->HTotal;
+    if (v->RangeClk && t->Clock > v->RangeClk)
+        return 0;
+    if (v->RangeMaxV && hz > v->RangeMaxV)
+        return 0;
+    if (v->RangeMaxH && hk > v->RangeMaxH)
+        return 0;
+    if (t->Vic && v->Y420Vic[t->Vic & 0x7F] && !v->Vic[t->Vic & 0x7F])
+        return 0;
+    return 1;
+}
+
+/* The refresh rates (mHz) Windows would list at W x H: target set (source
+ * pinned at W x H) and monitor set both have it, and Windows' EDID admits
+ * it. */
+static unsigned win_rates(const unsigned char *e, unsigned len, const MW_TIMING *m, unsigned n, unsigned w,
+                          unsigned h, unsigned *mhz)
+{
+    WIN_VIEW v;
+    unsigned k = 0;
+    win_view(e, len, &v);
+    for (unsigned i = 0; i < n; i++) {
+        if (m[i].HDisplay != w || m[i].VDisplay != h)
+            continue;                       /* AddTargetModes: SizePinned */
+        if (!win_admits(&v, &m[i]))
+            continue;
+        mhz[k++] = MwTimingMilliHz(&m[i]);
+    }
+    return k;
+}
+
+static int has_rate(const unsigned *r, unsigned k, unsigned lo, unsigned hi)
+{
+    for (unsigned i = 0; i < k; i++)
+        if (r[i] >= lo && r[i] <= hi)
+            return 1;
+    return 0;
+}
+
+static int sums_ok(const unsigned char *e, unsigned len)
+{
+    for (unsigned b = 0; b * 128 < len; b++) {
+        unsigned char s = 0;
+        for (unsigned i = 0; i < 128; i++)
+            s = (unsigned char)(s + e[b * 128 + i]);
+        if (s != 0)
+            return 0;
+    }
+    return 1;
+}
+
+/* The Hisense as the device's trace of December 10 describes it (standard
+ * format; Edid_Sink 13: HDMI VSDB, basic audio, RGB range selectable;
+ * Edid_HfMax 0: no HDMI Forum block; Edid_MaxTmds 300000; Edid_Y420 4: four
+ * 4:2:0-only VICs; 4K30 first). The rest is a guess at a typical TV: a
+ * range limits descriptor stopping at 300 MHz and 68 kHz (4K30's 67.5),
+ * SVDs for 4K24..30, 1080p, 720p, 480p, 576p, and VICs 96, 97, 101, 102
+ * (4K50/60, 4096x2160 50/60) in the 4:2:0 Video Data Block. Dtd1Hz 60: a
+ * first detailed timing of 4K60 594 MHz, which some TVs keep in the
+ * standard format too. */
+static unsigned make_hisense(unsigned char *e, int dtd1_4k60)
+{
+    unsigned o;
+    memset(e, 0, 256);
+    e[0] = 0x00; memset(e + 1, 0xFF, 6); e[7] = 0x00;
+    e[8] = 0x20; e[9] = 0xA3;               /* "HEC" */
+    e[18] = 1; e[19] = 3;
+    e[35] = 0x21; e[36] = 0x08;
+    for (int i = 38; i < 54; i++)
+        e[i] = 1;
+    if (dtd1_4k60)
+        put_dtd(e + 54, 594000, 3840, 176, 88, 560, 2160, 8, 10, 90, 1, 1);    /* VIC 97 */
+    else
+        put_dtd(e + 54, 297000, 3840, 176, 88, 560, 2160, 8, 10, 90, 1, 1);    /* VIC 95 */
+    put_dtd(e + 72, 148500, 1920, 88, 44, 280, 1080, 4, 5, 45, 1, 1);          /* VIC 16 */
+    {
+        unsigned char *d = e + 90;           /* range limits: 24-60 Hz, 15-68 kHz, 300 MHz */
+        d[3] = 0xFD; d[5] = 24; d[6] = 60; d[7] = 15; d[8] = 68; d[9] = 30; d[10] = 0x00; d[11] = 0x0A;
+        for (int i = 12; i < 18; i++)
+            d[i] = 0x20;
+    }
+    {
+        unsigned char *d = e + 108;          /* name */
+        d[3] = 0xFC;
+        memcpy(d + 5, "HISENSE\n     ", 13);
+    }
+    e[126] = 1;
+    checksum(e);
+    {
+        unsigned char *x = e + 128;
+        static const unsigned char svd[] = { 95, 94, 93, 0x80 | 16, 31, 34, 33, 32, 4, 19, 2, 17, 1 };
+        o = 4;
+        x[0] = 0x02; x[1] = 3; x[3] = 0x70;
+        x[o++] = (unsigned char)((2 << 5) | sizeof(svd));
+        for (unsigned i = 0; i < sizeof(svd); i++)
+            x[o++] = svd[i];
+        x[o++] = (1 << 5) | 3;              /* audio: LPCM 2 ch */
+        x[o++] = 0x09; x[o++] = 0x07; x[o++] = 0x07;
+        x[o++] = (4 << 5) | 3;              /* speaker allocation */
+        x[o++] = 0x01; x[o++] = 0x00; x[o++] = 0x00;
+        x[o++] = (3 << 5) | 7;              /* HDMI VSDB, Max_TMDS_Clock 300 MHz */
+        x[o++] = 0x03; x[o++] = 0x0C; x[o++] = 0x00; x[o++] = 0x10; x[o++] = 0x00; x[o++] = 0x00; x[o++] = 60;
+        x[o++] = (7 << 5) | 2;              /* VCDB: QS */
+        x[o++] = 0x00; x[o++] = 0x40;
+        x[o++] = (7 << 5) | 5;              /* Y420VDB: 96, 97, 101, 102 */
+        x[o++] = 0x0E; x[o++] = 96; x[o++] = 97; x[o++] = 101; x[o++] = 102;
+        x[2] = (unsigned char)o;
+        checksum(x);
+    }
+    return 256;
+}
+
+static void test_windows_list(void)
+{
+    unsigned char e[256], w[512], w2[256];
+    MW_TIMING m[48];
+    MW_SINK s;
+    MW_EDID_LIMITS l;
+    unsigned n, k, fix, r[48];
+    const int all = MW_MODES_SCRAMBLE | MW_MODES_Y420;
+
+    /* The Hisense: the trace's facts. */
+    make_hisense(e, 0);
+    MwEdidSink(e, 256, &s);
+    MwEdidLimitsHf(e, 256, &l, 1);
+    CHECK((s.IsHdmi | s.Scdc << 1 | s.BasicAudio << 2 | s.RgbQs << 3) == 13 && s.HfMaxKhz == 0 && s.Y420Only == 4 &&
+          l.MaxClock == 300000, "Hisense: Edid_Sink %u, HfMax %u, Y420 %u, MaxTmds %u",
+          s.IsHdmi | s.Scdc << 1 | s.BasicAudio << 2 | s.RgbQs << 3, s.HfMaxKhz, s.Y420Only, l.MaxClock);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    MwHdmiDefaultFirstEx(m, n, 0);
+    CHECK(m[0].HDisplay == 3840 && MwTimingMilliHz(&m[0]) == 30000 && !m[0].Yuv420, "Hisense: 4K30 first");
+    CHECK(find_fmt(m, n, 3840, 2160, 59990, 60010, 1) < n && find_fmt(m, n, 3840, 2160, 59930, 59950, 1) < n &&
+          find_fmt(m, n, 3840, 2160, 49990, 50010, 1) < n, "Hisense: 4K60/59.94/50 4:2:0 in the list");
+
+    /* As 2799 served it (the EDID as read): no 4K above 30 Hz. */
+    k = win_rates(e, 256, m, n, 3840, 2160, r);
+    CHECK(k >= 3 && has_rate(r, k, 29960, 30010) && !has_rate(r, k, 31000, 61000),
+          "EDID as read: Windows lists 4K only to 30 Hz (%u rates)", k);
+
+    /* The EDID Windows reads now. */
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    CHECK(fix == (MW_WEDID_RANGE_CLOCK | MW_WEDID_RANGE_FREQ | MW_WEDID_Y420VDB), "Hisense fixes 0x%x", fix);
+    CHECK(sums_ok(w, 256), "checksums");
+    CHECK(memcmp(w, e, 54) == 0 && memcmp(w + 54, e + 54, 36) == 0, "header and detailed timings untouched");
+    CHECK(w[90 + 9] == 60 && w[90 + 8] == 135 && w[90 + 6] == 60 && w[90 + 5] == 24 && w[90 + 7] == 15,
+          "range: 600 MHz, 135 kHz, 60 Hz; minimums kept (%u %u %u)", w[99], w[98], w[96]);
+    k = win_rates(w, 256, m, n, 3840, 2160, r);
+    printf("Hisense, Windows' 4K rates:");
+    for (unsigned i = 0; i < k; i++)
+        printf(" %u.%03u", r[i] / 1000, r[i] % 1000);
+    printf("\n");
+    CHECK(has_rate(r, k, 59990, 60010) && has_rate(r, k, 59930, 59950) && has_rate(r, k, 49990, 50010) &&
+          has_rate(r, k, 29960, 30010), "now 60, 59.94, 50 and 30 Hz");
+    /* Every list entry passes Windows' view of the new EDID. */
+    {
+        WIN_VIEW v;
+        win_view(w, 256, &v);
+        for (unsigned i = 0; i < n; i++)
+            CHECK(win_admits(&v, &m[i]), "entry %u (%ux%u %u kHz) admitted", i, m[i].HDisplay, m[i].VDisplay,
+                  m[i].Clock);
+    }
+    /* What the driver makes of the new EDID: the same as of the old, so
+     * nothing but Windows reads it; the sink facts the same. */
+    {
+        MW_SINK s2;
+        MwEdidSink(w, 256, &s2);
+        CHECK(s2.IsHdmi && s2.BasicAudio && s2.RgbQs && !s2.Scdc && s2.Y420Only == 0, "sink bits kept, no 4:2:0 VDB");
+    }
+    /* The default stays 4K30 RGB: preferred is entry 0 in both mode sets,
+     * and the first detailed timing (4K30) is unchanged. */
+    {
+        MW_TIMING d;
+        CHECK(MwEdidDtd(w + 54, &d) && d.Clock == 297000 && d.HDisplay == 3840, "preferred timing 4K30");
+    }
+
+    /* A TV whose first detailed timing is 4K60 (594 MHz) in the standard
+     * format: HdmiYuv420 1 gives Windows 4K30 RGB as the preferred timing;
+     * 2 keeps 4K60. */
+    make_hisense(e, 1);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    MwHdmiDefaultFirstEx(m, n, 0);
+    CHECK(find_fmt(m, n, 3840, 2160, 59990, 60010, 1) < n, "4K60 DTD: as 4:2:0 in the list");
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    {
+        MW_TIMING d;
+        CHECK((fix & MW_WEDID_DTD1) && MwEdidDtd(w + 54, &d) && d.Clock == 297000 && d.HDisplay == 3840 &&
+              d.VDisplay == 2160 && MwTimingMilliHz(&d) == 30000, "HdmiYuv420 1: preferred timing now 4K30");
+        CHECK(memcmp(w + 54 + 12, e + 54 + 12, 5) == 0, "image size kept");
+    }
+    CHECK(sums_ok(w, 256), "checksums (DTD)");
+    fix = MwEdidForWindows(e, 256, m, n, 1, w2);
+    CHECK(!(fix & MW_WEDID_DTD1) && memcmp(w2 + 54, e + 54, 18) == 0, "HdmiYuv420 2: preferred timing 4K60 kept");
+
+    /* HdmiYuv420 0: no 4:2:0 modes, no scrambled ones: the EDID as read. */
+    make_hisense(e, 0);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_SCRAMBLE);
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    CHECK(fix == 0 && memcmp(w, e, 256) == 0, "HdmiYuv420 0: unchanged");
+
+    /* An RGB monitor at 340 MHz or less: unchanged. */
+    {
+        unsigned char mon[512];
+        unsigned len = make_monitor(mon, 0);
+        n = MwHdmiModesHf(mon, len, 3840 * 2160, m, 48, all);
+        fix = MwEdidForWindows(mon, len, m, n, 0, w);
+        CHECK(fix == 0 && memcmp(w, mon, len) == 0, "RGB monitor: unchanged");
+        len = 128;
+        fix = MwEdidForWindows(mon, len, m, n, 0, w);
+        CHECK(fix == 0 && memcmp(w, mon, len) == 0, "base block only: unchanged");
+    }
+    {
+        n = MwHdmiModesHf(aoc_q27b3s2, 256, 3840 * 2160, m, 48, all);
+        fix = MwEdidForWindows(aoc_q27b3s2, 256, m, n, 0, w);
+        CHECK(fix == 0 && memcmp(w, aoc_q27b3s2, 256) == 0, "AOC Q27B3S2: unchanged");
+        k = win_rates(aoc_q27b3s2, 256, m, n, 2560, 1440, r);
+        CHECK(has_rate(r, k, 99000, 101000), "AOC: the model lists 1440p100 (398 MHz) as Windows did");
+    }
+
+    /* The standard-format TV of make_tv (HF-VSDB 340 MHz, no range): the
+     * 4:2:0 VDB made ordinary, nothing else. */
+    make_tv(e, 0);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    MwHdmiDefaultFirstEx(m, n, 0);
+    k = win_rates(e, 256, m, n, 3840, 2160, r);
+    CHECK(!has_rate(r, k, 49000, 61000), "make_tv standard, as read: no 4K50/60");
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    CHECK(fix == MW_WEDID_Y420VDB && sums_ok(w, 256), "make_tv standard fixes 0x%x", fix);
+    k = win_rates(w, 256, m, n, 3840, 2160, r);
+    CHECK(has_rate(r, k, 59990, 60010) && has_rate(r, k, 49990, 50010), "make_tv standard: 4K60 and 50 listed");
+    MwEdidSink(w, 256, &s);
+    CHECK(s.HfMaxKhz == 340000 && s.Scdc && s.Y420Only == 0, "HF block as read");
+
+    /* Enhanced format: 4K60 RGB scrambled (594 MHz), VIC 97 in the Video
+     * Data Block and no range limits: listed as read, left as read. */
+    make_tv(e, 1);
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    k = win_rates(e, 256, m, n, 3840, 2160, r);
+    CHECK(has_rate(r, k, 59990, 60010) && has_rate(r, k, 49990, 50010), "make_tv enhanced: 4K60 RGB listed");
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    CHECK(fix == 0 && memcmp(w, e, 256) == 0, "enhanced: unchanged (0x%x)", fix);
+    /* HdmiScrambling 0 on it: 4K60 as 4:2:0 from the Capability Map. */
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, MW_MODES_Y420);
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    k = win_rates(w, 256, m, n, 3840, 2160, r);
+    CHECK(fix == 0 && has_rate(r, k, 59990, 60010), "enhanced, no scrambling: 4K60 4:2:0 listed (0x%x)", fix);
+    /* The same TV with a range limits descriptor at 300 MHz (an enhanced
+     * input that kept its standard one): raised to 600 MHz and 135 kHz. */
+    {
+        unsigned char *d = e + 90;
+        memset(d, 0, 18);
+        d[3] = 0xFD; d[5] = 24; d[6] = 60; d[7] = 15; d[8] = 68; d[9] = 30; d[11] = 0x0A;
+        checksum(e);
+    }
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    k = win_rates(e, 256, m, n, 3840, 2160, r);
+    CHECK(!has_rate(r, k, 49000, 61000), "enhanced, 300 MHz range, as read: no 4K50/60");
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    k = win_rates(w, 256, m, n, 3840, 2160, r);
+    CHECK(fix == (MW_WEDID_RANGE_CLOCK | MW_WEDID_RANGE_FREQ) && sums_ok(w, 256) && has_rate(r, k, 59990, 60010),
+          "enhanced, 300 MHz range: raised, 4K60 RGB listed (0x%x)", fix);
+
+    /* A 4:2:0 VDB before a Video Data Block that a Capability Map counts:
+     * left alone (the map's SVD indices would move). */
+    make_hisense(e, 0);
+    {
+        unsigned char *x = e + 128, tmp[127];
+        unsigned end = x[2], o = 4, vdb = 1u + (x[4] & 0x1F), y = 6;
+        /* move the 4:2:0 VDB (last 6 bytes) to the front, add a CMDB */
+        memcpy(tmp, x + end - y, y);
+        memmove(x + 4 + y, x + 4, end - 4 - y);
+        memcpy(x + 4, tmp, y);
+        o = end;
+        x[o++] = (7 << 5) | 2; x[o++] = 0x0F; x[o++] = 0x01;
+        x[2] = (unsigned char)o;
+        checksum(x);
+        (void)vdb;
+    }
+    n = MwHdmiModesHf(e, 256, 3840 * 2160, m, 48, all);
+    fix = MwEdidForWindows(e, 256, m, n, 0, w);
+    CHECK(!(fix & MW_WEDID_Y420VDB) && (fix & MW_WEDID_RANGE_CLOCK) && sums_ok(w, 256),
+          "4:2:0 VDB before a counted VDB: kept (0x%x)", fix);
+}
+
 int main(void)
 {
+    test_yuv420();
+    test_windows_list();
     test_scrambling();
     test_vp();
     test_pll();
@@ -587,7 +1125,7 @@ int main(void)
     test_modes();
     test_default60();
     /* The HdmiHpd level: an explicit value wins, none is 3 on HDMI, 0 on the panel. */
-    CHECK(MwHpdLevelFor(MW_HPD_UNSET, 0) == 3 && MwHpdLevelFor(MW_HPD_UNSET, 1) == 0, "defaults");
+    CHECK(MwHpdLevelFor(MW_HPD_UNSET, 0) == 3 && MwHpdLevelFor(MW_HPD_UNSET, 1) == 3, "defaults");
     for (unsigned v = 0; v <= 3; v++)
         CHECK(MwHpdLevelFor(v, 0) == v && MwHpdLevelFor(v, 1) == v, "explicit %u", v);
     CHECK(MwHpdLevelFor(7, 0) == 3 && MwHpdLevelFor(7, 1) == 3, "above 3 is 3");

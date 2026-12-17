@@ -24,7 +24,9 @@ Offered, in this order:
    and VII, where 120 and 144 Hz modes usually are).
 2. CTA-861 VICs: every progressive VIC up to 340 MHz (594 MHz 4K with
    scrambling), each 24, 30, 60 or
-   120 Hz VIC also at its 1000/1001 rate.
+   120 Hz VIC also at its 1000/1001 rate; with `HdmiYuv420`, the VICs of
+   the YCbCr 4:2:0 Video Data Block, and those of the 4:2:0 Capability
+   Map that do not fit as RGB, as 4:2:0 (below).
 3. Standard timings: the VESA DMT timing of that size and rate, else CVT
    reduced blanking, only when the EDID has a range limits descriptor and
    the mode is inside it.
@@ -36,11 +38,11 @@ lit. Modes are dropped unless:
 
 | Limit | Value | Why |
 |---|---|---|
-| TMDS clock | at most 340 MHz; up to 600 MHz with HDMI 2.0 scrambling | above 340 only for a sink whose HF-VSDB or HF-SCDB has SCDC_Present and a higher Max_TMDS_Character_Rate, and `HdmiScrambling` on |
+| TMDS clock | at most 340 MHz; up to 600 MHz with HDMI 2.0 scrambling | above 340 only for a sink whose HF-VSDB or HF-SCDB has SCDC_Present and a higher Max_TMDS_Character_Rate, and `HdmiScrambling` on; a 4:2:0 mode's TMDS clock is half its pixel clock and never above 340 |
 | Sink TMDS clock | the HDMI VSDB's Max_TMDS_Clock, when given | older HDMI 1.x sinks |
 | PHY | `MwRopllFor` finds a ROPLL setting | table, else calculated |
 | Width | multiple of 4 | VOP2 widens other widths past the primary |
-| Size | within VP0 (4096x2304) and `HdmiMaxPixels` | the reserved framebuffer |
+| Size | within VP0 (4096x2304) and `HdmiMaxPixels` (3840x2160) | the reserved framebuffer; 4096x2160 (VICs 98 to 102) only with `HdmiMaxPixels` 8847360, and then it is the default on a TV that lists it |
 | Scan | progressive | |
 
 Two entries of the same size within 0.05% in refresh rate count as one
@@ -67,6 +69,69 @@ and clear it as administrator, then restart:
     reg export "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" gfx-backup.reg
     reg delete "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration" /f
     reg delete "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Connectivity" /f
+
+### 4K at 60 Hz
+
+What it takes, and where each part stands (December 10, 2026):
+
+| Part | 4K60 RGB (594 MHz TMDS) | 4K60 YCbCr 4:2:0 (297 MHz TMDS) |
+|---|---|---|
+| VP0 | 4096x2304, two pixels a clock, dclk 594 MHz (dclk_core 297): within the firmware's 600 MHz and mainline's `VOP2_MAX_DCLK_RATE` | `OUT_MODE` 14, `POST_DSP_OUT_R2Y`, `PRE_DITHER_DOWN`, `IF_CTRL` `DCLK_SEL_OUT`, `CLK_CTRL` 4 (dclk 297, dclk_out / 2), overlay `YUV_MODE`, Esmart0 R2Y BT.709 limited, background YCbCr black, as mainline `rk3576_set_intf_mux` |
+| Pixel clock | the HDPTX PHY's (`CLKSEL_CON147` bit 11), as for every HDMI mode | the same, at 297 MHz |
+| PHY | the ROPLL table's 5940000 entry, lanes at the 1/40 clock ratio | the 2970000 entry (4K30's), 1/10 |
+| Controller | SCDC TMDS_Config and `SCRAMB_CONFIG0`, re-checked every 2 s | `VO0_GRF_SOC_CON8` colour format 3, AVI Y = 3, C = BT.709, VIC 97 |
+| Sink | HF-VSDB with SCDC_Present and a Max_TMDS_Character_Rate of 600 MHz, VIC 97 in the Video Data Block | VIC 97 in the 4:2:0 Video Data Block, or in the Capability Map |
+| Framebuffer | 3840x2160x4 = 33 MB (`Hpd_Reserve` 33177600), a 36 MB scan-out slot, as 4K30 | the same |
+| Run | scrambling ran at 1440p100 on the TaishanPi 3M (same SoC); 594 MHz never | not run |
+
+On the Vita with a Hisense 4K TV (December 10) the list stopped at 4K30:
+`Hpd_Scrambling` 1, 25 modes, the first 4K30 at 297 MHz. With scrambling
+on and VIC 97 at 600 MHz the list would have had 4K60 and made it the
+default, so the TV said one of: no SCDC_Present, a Max_TMDS_Character_Rate
+of 340 MHz or less, or 4K60 for 4:2:0 only. That is what a TV input in its
+standard HDMI format says (Hisense: HDMI 2.0 format "Standard"; "Enhanced"
+lists 4K60 RGB). Not verified: that boot's trace did not keep the EDID. Now
+`Edid_HfMax`, `Edid_MaxTmds`, `Edid_Y420` and `Edid_Raw` say which.
+
+So, for such a TV:
+
+- Input in its enhanced format: 4K60 RGB at 594 MHz, scrambled; the
+  default for a TV with no saved arrangement (Windows keeps a saved one:
+  pick 60 Hz under Advanced display).
+- Standard format: 4K60, 59.94 and 50 Hz as 4:2:0 (`HdmiYuv420` 1), only
+  from Settings > Display > Advanced display > Choose a refresh rate, under
+  Windows' 15 s revert; the default stays 4K30 RGB. `HdmiYuv420` 2 makes the
+  4:2:0 mode the default too, once it is known to show a picture.
+  `Edid_C<i>` has bit 31 set for a 4:2:0 mode, `Mset_Yuv420` 1 when one is
+  set.
+
+On the Vita (Mali 2798/2799, December 10) the list had 4K60, 59.94 and 50
+as 4:2:0 (`Edid_C21`-`23` 0x80091050/0x80090dff, `Edid_Y420` 4,
+`Edid_MaxTmds` 300000, `Edid_HfMax` 0) in both the monitor and the target
+mode sets, and Settings still stopped at 30 Hz, with no commit asked for.
+The driver's sets do not drop them (`AddTargetModes` keeps every timing of
+the pinned size; `RecommendMonitorModes` adds every entry): Windows does,
+most likely (not yet shown on the device) from its own reading of the EDID
+(`QueryDeviceDescriptor`): to it 4K60 is a
+594 MHz RGB timing, beyond a range limits descriptor at 300 MHz and named
+only in the 4:2:0 Video Data Block, and a WDDM 2.0 driver cannot say "as
+4:2:0" (wire formats are WDDM 2.2+). So since 7.11.47.2801 Windows reads an
+EDID that admits the list's modes (`HdmiWinEdid`, `MwEdidForWindows`,
+`Hpd_WinEdid`): range limits raised just to cover them, the 4:2:0 VDB as an
+ordinary VDB, and a 4:2:0-only preferred timing replaced by the RGB one so
+the default stays RGB. The VSDB's Max_TMDS_Clock is left: Windows listed the
+AOC's 398 MHz 1440p100 under a VSDB of 340 MHz. An EDID with nothing beyond
+its own RGB limits reaches Windows unchanged. `Hpd_MonPre`, `Hpd_MonDup` and
+`Hpd_MonFail` say what Windows' monitor mode set held and refused.
+
+Text in 4:2:0 has half the colour resolution: coloured text looks soft.
+4K30 RGB is sharp but the pointer moves at 30 Hz.
+
+DisplayPort: on VP0 (the panel at home on VP1) a mode's clock must be a
+GPLL or CPLL divider (`DpClockTolPpm`); 4K30 is GPLL / 4 exactly and fits
+two HBR2 lanes (7.1 of 8.64 Gbit/s), but DP's framebuffer is 2560x1600
+unless `DpMaxPixels` is 8294400. 1440p60 (241.5 MHz) is 1.6 % from the
+nearest divider; 4K60 needs four lanes (firmware) and is out of reach.
 
 ### Failures and revert
 
@@ -163,6 +228,11 @@ main SYSTEM hive loaded. Deleting the value returns to the default.
 
 ## Known issues
 
+- YCbCr 4:2:0 (`HdmiYuv420`) is written from mainline Linux 7.4 and the
+  RK3576 VOP2 register map and checked on the host only. VP0's overlay,
+  Esmart0's colour conversion and the background are put back to RGB by
+  the next RGB, DisplayPort or panel mode set on VP0 (`hdmi.c` `Vp0Yuv`).
+  Only Esmart0 converts; the driver puts no other window on VP0.
 - Above 340 MHz (2560x1440@100 at 398 MHz, 4K at 594 MHz) the mode set
   writes the sink's SCDC TMDS_Config (1/40 clock ratio and scrambling),
   enables the controller's scrambler (`SCRAMB_CONFIG0`) and waits 100 ms,

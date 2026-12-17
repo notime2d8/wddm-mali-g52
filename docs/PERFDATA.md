@@ -132,7 +132,7 @@ dxgkrnl's queries; `PerfData` does not turn it off.
 |---|---|---|
 | `\RK3576 GPU(gpu0)\Temperature (C)` | rawcount | the hotter of TSADC 3 and 5, whole degrees; 0 when the TSADC is not running |
 | `\RK3576 GPU(gpu0)\Clock (MHz)` | rawcount | 198, 594 or 702; 0 on the PVTPLL path |
-| `\RK3576 GPU(gpu0)\% busy` | 100nsec_timer | time job chains ran, both slots; a running chain counts when it ends |
+| `\RK3576 GPU(gpu0)\% busy` | 100nsec_timer | time at least one job chain ran, either slot, counted once when both slots ran (`JobSlotOverlap`, since 7.11.47.2774); credited when a chain starts or ends |
 | `\RK3576 GPU(gpu0)\Throttled` | rawcount | 1 while the guard holds 594 MHz |
 | `\RK3576 GPU(gpu0)\Throttled reason` | rawcount | 0 not held, 1 thermal (85 C, back after `GpuClkRestoreHoldSec` below 75 C), 2 faults (two above 600 MHz within 10 minutes, until restart). [PERF.md](PERF.md#temperature-guard-and-fault-policy) |
 | `\RK3576 GPU(gpu0)\WDDM version` | rawcount | 20, 13, or 24 for a 2.4 probe |

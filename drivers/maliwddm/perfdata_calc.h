@@ -157,7 +157,7 @@ MW_PD_INLINE unsigned long MwPcwMhz(unsigned long Hz)
 
 /* "% busy" is a perf_100nsec_timer: the busy time in 100 ns units, which
  * PDH divides by the elapsed time between two samples. The driver counts
- * QueryPerformanceCounter ticks (SlotTicks). No overflow for any uptime:
+ * QueryPerformanceCounter ticks (Busy, slots_calc.h). No overflow for any uptime:
  * whole seconds and the remainder are scaled apart. */
 MW_PD_INLINE unsigned long long MwPcwTicksTo100ns(unsigned long long Ticks, unsigned long long Hz)
 {

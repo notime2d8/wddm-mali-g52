@@ -53,7 +53,7 @@
 #define MW_DDI_MAX          96
 #define MW_WD_PERIOD_MS     1000
 #define MW_WD_STUCK_MS      2000
-#define MW_WD_COUNTERS      20
+#define MW_WD_COUNTERS      48
 #define MW_WD_EVERY_S_LATE  10      /* after the first 5 min, write every 10 s
                                      * unless something changed */
 
@@ -292,6 +292,110 @@ static void RecentNote(MW_DDI_SLOT *S, LONG Q)
         e->Image[i] = 0;
     InterlockedExchange64(&RecentTick, e->Tick);
     InterlockedExchange(&e->Seq, Q);
+}
+
+/* ---- crash note ----
+ * The card's storage driver writes no crash dump (volmgr 161), so with a
+ * probe in effect a bugcheck callback puts what a minidump would say first
+ * into the firmware variable MaliCrash (GUID below), where Windows itself
+ * puts BugCheckCode: the code and parameters, the faulting context of a
+ * 0x3B (pc, lr, x0 to x7 and the frame chain's return addresses) and the
+ * bases of the modules those addresses fall in, read at start (they move
+ * every boot). Read it after the restart with GetFirmwareEnvironmentVariable
+ * or from the variable store on the card. */
+#include <aux_klib.h>
+NTSTATUS HalSetEnvironmentVariableEx(PWSTR Name, LPGUID Vendor, PVOID Value, ULONG Length, ULONG Attributes);
+
+#define MW_CRASH_MODULES 10
+#define MW_CRASH_FRAMES 24
+static struct {
+    ULONG Magic, Code;                  /* 'MWCR' */
+    ULONG64 P[4];
+    ULONG64 Pc, Lr, Sp, Fp, X[8];
+    ULONG64 Ret[MW_CRASH_FRAMES];
+    ULONG64 Base[MW_CRASH_MODULES];
+    ULONG Size[MW_CRASH_MODULES];
+    CHAR Name[MW_CRASH_MODULES][12];
+} CrashNote;
+static KBUGCHECK_CALLBACK_RECORD CrashRecord;
+static GUID CrashGuid = {0x4d57a11c, 0x6d61, 0x6c69, {0x63, 0x72, 0x61, 0x73, 0x68, 0x6e, 0x6f, 0x74}};
+
+static VOID CrashCallback(PVOID Buffer, ULONG Length)
+{
+    KBUGCHECK_DATA d = {0};
+
+    UNREFERENCED_PARAMETER(Buffer);
+    UNREFERENCED_PARAMETER(Length);
+    d.BugCheckDataSize = sizeof(d);
+    if (!NT_SUCCESS(AuxKlibGetBugCheckData(&d)))
+        return;
+    CrashNote.Magic = 'RCWM';
+    CrashNote.Code = d.BugCheckCode;
+    CrashNote.P[0] = d.Parameter1;
+    CrashNote.P[1] = d.Parameter2;
+    CrashNote.P[2] = d.Parameter3;
+    CrashNote.P[3] = d.Parameter4;
+    /* 0x3B SYSTEM_SERVICE_EXCEPTION: parameter 3 is the context record. */
+    if (d.BugCheckCode == 0x3B && MmIsAddressValid((PVOID)d.Parameter3) &&
+        MmIsAddressValid((PUCHAR)d.Parameter3 + sizeof(CONTEXT) - 1)) {
+        const CONTEXT *c = (const CONTEXT *)d.Parameter3;
+        ULONG64 fp = c->Fp;
+
+        CrashNote.Pc = c->Pc;
+        CrashNote.Lr = c->Lr;
+        CrashNote.Sp = c->Sp;
+        CrashNote.Fp = fp;
+        for (ULONG i = 0; i < 8; i++)
+            CrashNote.X[i] = c->X[i];
+        for (ULONG i = 0; i < MW_CRASH_FRAMES; i++) {
+            const ULONG64 *f = (const ULONG64 *)fp;
+            if (fp == 0 || (fp & 7) != 0 || !MmIsAddressValid((PVOID)f) || !MmIsAddressValid((PVOID)(f + 1)))
+                break;
+            CrashNote.Ret[i] = f[1];
+            if (f[0] <= fp)
+                break;
+            fp = f[0];
+        }
+    }
+    (void)HalSetEnvironmentVariableEx(L"MaliCrash", &CrashGuid, &CrashNote, sizeof(CrashNote), 7);
+}
+
+/* DriverEntry, PASSIVE_LEVEL, with a probe in effect. */
+void MwCrashNoteInit(void)
+{
+    static const PCSTR want[MW_CRASH_MODULES] = {
+        "dxgkrnl.sys", "dxgmms2.sys", "ntoskrnl.exe", "win32kbase.sys", "win32kfull.sys",
+        "win32k.sys", "cdd.dll", "watchdog.sys", "maliwddm.sys", "dxgmms1.sys",
+    };
+    AUX_MODULE_EXTENDED_INFO *m;
+    ULONG bytes = 0;
+
+    if (!NT_SUCCESS(AuxKlibInitialize()) ||
+        !NT_SUCCESS(AuxKlibQueryModuleInformation(&bytes, sizeof(*m), NULL)) || bytes == 0)
+        return;
+    m = ExAllocatePool2(POOL_FLAG_PAGED, bytes, MW_TAG);
+    if (m == NULL)
+        return;
+    if (NT_SUCCESS(AuxKlibQueryModuleInformation(&bytes, sizeof(*m), m))) {
+        for (ULONG i = 0; i < bytes / sizeof(*m); i++) {
+            const CHAR *file = (const CHAR *)m[i].FullPathName + m[i].FileNameOffset;
+            for (ULONG k = 0; k < MW_CRASH_MODULES; k++) {
+                if (_stricmp(file, want[k]) != 0)
+                    continue;
+                CrashNote.Base[k] = (ULONG64)(ULONG_PTR)m[i].BasicInfo.ImageBase;
+                CrashNote.Size[k] = m[i].ImageSize;
+                (void)RtlStringCbCopyNA(CrashNote.Name[k], sizeof(CrashNote.Name[k]), want[k], 11);
+            }
+        }
+    }
+    ExFreePoolWithTag(m, MW_TAG);
+    KeInitializeCallbackRecord(&CrashRecord);
+    (void)KeRegisterBugCheckCallback(&CrashRecord, CrashCallback, NULL, 0, (PUCHAR)"maliwddm");
+}
+
+void MwCrashNoteStop(void)
+{
+    (void)KeDeregisterBugCheckCallback(&CrashRecord);
 }
 
 void MwDdiEnter(MW_DDI_SLOT *S)
@@ -602,6 +706,34 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
      * set, virtual submits (all, node 0), PTEs written, page-table updates
      * refused. */
     Mw2xCounters(&counters[12], 8);
+    /* Shape 1: copy-node holds begun (B1, I1), paging packets held as not
+     * carried out, physical user contexts refused (Wddm2VirtualOnly). */
+    counters[20] = A->CopyHolds;
+    {
+        ULONG c[10];
+        Mw2xCounters(c, 10);
+        counters[21] = c[9];
+    }
+    counters[22] = A->PhysicalRefused;
+    counters[24] = (ULONG)A->PteRamVotes;
+    counters[25] = (ULONG)A->PteRamOther;
+    counters[26] = A->VirtualRefused;
+    counters[27] = A->VirtualRefusedFlags;
+    counters[28] = A->VirtFaults;
+    counters[29] = A->VirtFaultStatus;
+    counters[31] = A->PresentGone;
+    counters[32] = A->SkipDstNone;
+    counters[33] = A->SkipDstPages;
+    counters[34] = A->SkipSrcPages;
+    counters[35] = A->LastPresentShape;
+    counters[46] = A->AsHealed;
+    counters[47] = A->PtFlushes;
+    for (ULONG i = 0; i < 10; i++)
+        counters[36 + i] = A->FaultRec[i];
+    counters[30] = 0;           /* quarantined address-space slots, a bit each */
+    for (ULONG as = 1; as < MW_AS_COUNT; as++)
+        counters[30] |= A->AddressSpaces.Slots[as].Unusable ? 1u << as : 0;
+    counters[23] = (ULONG)A->PteAddressUnits;  /* 0xFFFFFFFF page numbers (expected), 1 bytes, 0 unverified (I2) */
     if (RtlCompareMemory(counters, W->Counters, sizeof(counters)) != sizeof(counters))
         changed = TRUE;
 
@@ -626,6 +758,12 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
             L"Wd_Presents", L"Wd_Seq", L"Wd_GpuUp",
             L"Wd_CopySubmits", L"Wd_CopyFence", L"Wd_Processes", L"Wd_RootSets",
             L"Wd_VirtSubmits", L"Wd_VirtSubmits3d", L"Wd_PteWrites", L"Wd_PtRefused",
+            L"Wd_CopyHolds", L"Wd_PagingHeld", L"Wd_PhysicalRefused", L"Wd_PteUnits", L"Wd_PteRamVotes", L"Wd_PteRamOther",
+            L"Wd_VirtualRefused", L"Wd_VirtualRefusedFlags",
+            L"Wd_VirtFaults", L"Wd_VirtFaultStatus", L"Wd_AsUnusable",
+            L"Wd_PresentGone", L"Wd_SkipDstNone", L"Wd_SkipDstPages", L"Wd_SkipSrcPages", L"Wd_LastPresentShape",
+            L"Wd_FltImage0", L"Wd_FltImage1", L"Wd_FltImage2", L"Wd_FltImage3", L"Wd_FltSlotCmd", L"Wd_FltJc",
+            L"Wd_FltHead", L"Wd_FltAgeUs", L"Wd_FltSeconds", L"Wd_FltFence", L"Wd_AsHealed", L"Wd_PtFlushes",
         };
         WCHAR lastText[160];
 

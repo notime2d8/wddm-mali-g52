@@ -127,6 +127,21 @@ Display orientation
   m5test perf writes T_Rotation (degrees), T_RotFlipCopies and
   T_RotPresents (frames the driver turned) to Device Parameters\maliwddm.
 
+  A panel mounted at an angle to its scan, such as a 1080x1920 panel in a
+  landscape handheld, can be made to come up the right way up, from Setup
+  and the sign-in screen on: PanelRotation is the rotation that shows it
+  upright (the firmware can give it instead, as GPU0.PROT). The driver then
+  offers Windows only that rotation until Windows has committed it once,
+  and all four afterwards (PanelRotationLock 1); a saved unrotated layout
+  from before is refused once. HDMI is never affected. For example, for
+  an upright landscape at 90 degrees:
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v PanelRotation /t REG_DWORD /d 90 /f
+
+  The trace has PanelUpright, PanelRotFrom, PanelRotLock and PanelRotSeen
+  in Device Parameters\maliwddm, and T_PanelRotMask (bit n: n * 90
+  degrees offered now). docs/SETTINGS.md lists the values.
+
 Resolution and refresh rate on HDMI
 
   On an HDMI boot the driver sets the monitor's modes itself (HdmiHpd 3,

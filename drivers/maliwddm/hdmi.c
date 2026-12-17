@@ -199,6 +199,8 @@ enum { M_IOC = 1, M_GPIO4 = 2, M_VO0 = 4, M_PHYGRF = 8, M_PHY = 16, M_CTL = 32, 
 #define VOP_HDMI0_IF_CTRL       0x184
 #define VP0_DSP_CTRL            0xC00
 #define VP0_CLK_CTRL            0xC0C
+#define VP0_DSP_BG              0xC2C
+#define VOP_OVL_CTRL0           0x600
 #define VP0_PRE_SCAN_HTIMING    0xC30
 #define VP0_POST_DSP_HACT_INFO  0xC34
 #define VP0_POST_DSP_VACT_INFO  0xC38
@@ -208,6 +210,7 @@ enum { M_IOC = 1, M_GPIO4 = 2, M_VO0 = 4, M_PHYGRF = 8, M_PHY = 16, M_CTL = 32, 
 #define VP0_DSP_HACT_ST_END     0xC4C
 #define VP0_DSP_VTOTAL_VS_END   0xC50
 #define VP0_DSP_VACT_ST_END     0xC54
+#define ESMART0_CTRL0           0x1800
 #define ESMART0_YRGB_MST        0x1814
 #define ESMART0_VIR             0x181C
 #define ESMART0_ACT_INFO        0x1820
@@ -638,6 +641,32 @@ NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len)
     d.A = A;
     d.C = A->Hdmi.Ctl;
     d.Deadline = t0 + 2000 * 10000ull;          /* 2 s for all of it */
+    /* The board's DDC needs the controller's SDA falling delay: the vendor
+     * kernel's dw_hdmi_i2c_init writes it to RK_PLUS_GRF_CON8 (controller
+     * base + 0x18020) from the DTS's rockchip,sda-falling-delay-ns = <360>
+     * (dw_hdmi_qp_rockchip_sda_delay_cal: the first divider i with
+     * ceil(ns / ((i + 1) * 40)) <= 15). Without it every DDC request was
+     * NACKed here (Edid_Nacks 125, December 1, 2026). HdmiSdaDelayNs 0
+     * leaves the register alone. */
+    if (A->Hdmi.SdaDelayNs != 0) {
+        ULONG ns = A->Hdmi.SdaDelayNs, i, n = 0;
+        PUCHAR g;
+        for (i = 0; i <= 127; i++) {
+            n = (ns + (i + 1) * 40 - 1) / ((i + 1) * 40);
+            if (n <= 15)
+                break;
+        }
+        g = (i <= 127) ? MapOne(PA_HDMI + 0x18000u, PAGE_SIZE) : NULL;
+        if (g != NULL) {
+            ULONG v = (0xF0FFu << 16) | n << 12 | i << 1 | 1u;
+            Wr(g, 0x20, v);
+            MwLog(A, L"Edid_SdaDelay", v);
+            MwLog(A, L"Edid_SdaDelayRead", Rd(g, 0x20));
+            MmUnmapIoSpace(g, PAGE_SIZE);
+        } else {
+            MwLog(A, L"Edid_SdaDelay", 0);
+        }
+    }
     DdcInit(d.C);
     for (b = 0; b <= ext && (b + 1) * 128 <= Max; b++) {
         ULONG retry;
@@ -950,6 +979,28 @@ static BOOLEAN VpStandby(MW_HDMI *H)
     return FALSE;
 }
 
+/* YCbCr 4:2:0 on VP0 (hdmi_calc.h MW_VP_OUT_MODE_YUV420), or back to RGB:
+ * the overlay's YUV mode (RK3576_OVL_CTRL(0), 0 as the firmware and
+ * MwOvlWrites leave it), Esmart0's RGB-to-YCbCr conversion (SMART_CTRL0,
+ * read-modify-write: its other bits are the window's scale engine number)
+ * and the background. Nothing at all while VP0 has never been 4:2:0, so an
+ * RGB mode set, a DisplayPort one and the panel's write exactly what they
+ * always wrote. Taken with the next CFG_DONE; VP0 in standby. */
+static void Vp0Yuv(MW_HDMI *H, BOOLEAN Yuv)
+{
+    ULONG v;
+
+    if (!Yuv && !H->Vp0Yuv)
+        return;
+    if (Yuv && !H->Vp0Yuv)
+        H->Vp0BgSaved = Rd(H->Vop, VP0_DSP_BG);
+    VopW(H, VOP_OVL_CTRL0, Yuv ? MW_OVL_YUV_MODE : 0);
+    v = Rd(H->Vop, ESMART0_CTRL0);
+    VopW(H, ESMART0_CTRL0, (v & ~MW_ESMART_CTRL0_CSC) | (Yuv ? MW_ESMART_CTRL0_R2Y709 : 0));
+    VopW(H, VP0_DSP_BG, Yuv ? MW_VP_BG_YUV_BLACK : H->Vp0BgSaved);
+    H->Vp0Yuv = Yuv;
+}
+
 /* The port, the timing and the window, with VP0 in standby; then VP0 out of
  * it (Vop2Init, Vop2SetSmartWin, Vop2Enable). Everything else the firmware
  * programs on VP0 at boot is the same for HDMI and DSI and is left as it
@@ -968,11 +1019,14 @@ static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr,
          * CFG_DONE_IMD and PIN_POL 3 (memory: project_tspi3m_uefi_linux_display_touch).
          * Not while HdmiExtend has the panel on VP2: MIPI0 is VP2's then,
          * and this port is VP0. */
-        if (H->PanelVp != MW_PANEL_VP2)
+        /* Nor ever when the firmware lit the panel on VP1 or VP2
+         * (PanelHome): MIPI0 is that port's for good, lit or dark. */
+        if (H->PanelVp != MW_PANEL_VP2 && H->PanelHome == 0)
             VopW(H, VOP_MIPI0_IF_CTRL, MW_IF_CFG_DONE_IMD | MW_IF_PIN_POL(3));
         VopW(H, VOP_HDMI0_IF_CTRL, R->IfCtrl);
     }
     VopW(H, VP0_CLK_CTRL, R->ClkCtrl);
+    Vp0Yuv(H, R->Yuv420 != 0);
     /* VP_DSP_CTRL is written once, computed whole (memory:
      * project_rk3576_vop2_single_write), with STANDBY still set. */
     VopW(H, VP0_DSP_CTRL, R->DspCtrl | MW_VP_DSP_STANDBY);
@@ -1009,12 +1063,34 @@ static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr,
  * across the switch as DwHdmiQpSetup step [4] gates it. VP0 must be in
  * standby. With Div, dclk_vp0_src is set to CPLL / Div first (Vop2IfConfig's
  * MIPI0 branch). */
+/* dclk_vp0_src as the firmware had it for the panel when the driver started
+ * (MwHdmiPanelDclk): its parent and divider, 0 if not read. The Vita Pro's
+ * firmware may run the panel from VPLL at the exact rate (PcdVop2MipiDclkVpll),
+ * and CPLL / Div then is not the clock the DSI link was set up with. */
+static ULONG gPanelClksel145;
+
+static ULONG PllRate(MW_HDMI *H, ULONG Con0, ULONG ModeShift);
+
 static void DclkToCru(MW_HDMI *H, ULONG Div)
 {
     Wr(H->Cru, CRU_GATE(61), 0x20002000);       /* gate DCLK_VP0 */
     Wr(H->Cru, CRU_CLKSEL(147), 0x08000000);    /* DCLK_VP0 = dclk_vp0_src */
-    if (Div != 0)
+    if (Div != 0 && gPanelClksel145 != 0)
+        Wr(H->Cru, CRU_CLKSEL(145), (0x7FFu << 16) | (gPanelClksel145 & 0x7FF));
+    else if (Div != 0)
         Wr(H->Cru, CRU_CLKSEL(145), (0x7FFu << 16) | (1u << 8) | (Div - 1));
+    else if (H->PanelHome != 0) {
+        /* The panel is on VP1 or VP2 and dclk_vp0_src was never anybody's:
+         * it is as the loader left it (GPLL / 2 = 594 MHz in the dump of
+         * December 1, 2026, CLKSEL_CON145 0x1). VP0 runs on it between
+         * standby being released and the HDMI PHY's clock taking over, so
+         * give it the rate Android has there with HDMI or DP on VP0: GPLL
+         * 1188 MHz / 8 = 148.5 MHz. Until now this clock was the panel's
+         * 125 or 140 MHz at that moment, on every hot-plug mode set. */
+        ULONG gpll = PllRate(H, CRU_GPLL_CON0, 2) / 1000;
+        ULONG d = MwDclkDiv(gpll != 0 ? gpll : 1188000, 148500);
+        Wr(H->Cru, CRU_CLKSEL(145), (0x7FFu << 16) | (MW_DCLK_GPLL << 8) | (d - 1));
+    }
     Wr(H->Cru, CRU_GATE(61), (1u << 10 | 1u << 13) << 16);      /* ungate src and DCLK_VP0 */
     Us(2000);
 }
@@ -1067,7 +1143,7 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
 {
     MW_HDMI *H = M->H;
     PUCHAR c = H->Ctl;
-    ULONG bitrate = T->Clock * 10, st = 0;
+    ULONG bitrate = MwTmdsKhz(T) * 10, st = 0;
     BOOLEAN scr = MwHdmiScrambled(T);
     MW_ROPLL cfg;
     NTSTATUS s;
@@ -1118,10 +1194,11 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
     VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP0);
     Ms(20);
 
-    /* [4d] TMDS, not FRL; [5] RGB, 8 bpc; [6] HDCP2 bypass; [7] HDMI, not
+    /* [4d] TMDS, not FRL; [5] RGB, 8 bpc (a 4:2:0 mode: COLOR_FORMAT 3,
+     * mainline dw_hdmi_qp_rk3576_enc_init); [6] HDCP2 bypass; [7] HDMI, not
      * DVI (forced, as the firmware does); [7b] no scrambling. */
     Hw(H->Vo0Grf, VO0_GRF_SOC_CON1, 1u << 0, 0);
-    Hw(H->Vo0Grf, VO0_GRF_SOC_CON8, 0xFFu << 4, 0);
+    Hw(H->Vo0Grf, VO0_GRF_SOC_CON8, 0xFFu << 4, T->Yuv420 ? MW_GRF_COLOR_YUV420 : 0);
     Mod(c, HDCP2LOGIC_CONFIG0, HDCP2_BYPASS, HDCP2_BYPASS);
     Mod(c, LINK_CONFIG0, 0, OPMODE_FRL | OPMODE_FRL_4LANES | OPMODE_DVI);
     Wr(c, SCRAMB_CONFIG0, 0);
@@ -1148,7 +1225,9 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
     /* [9] InfoFrames. */
     Mod(c, FRAME_COMPOSER_CONFIG9, KEEPOUT_REKEY_ALWAYS, KEEPOUT_REKEY_CFG);
     Wr(c, FLT_CONFIG0, 0);
-    Infoframes(H, T, &H->Sink, H->Sink.Scdc);
+    /* A 4:2:0 mode is HDMI 2.0 whatever the sink's SCDC: its VIC goes in
+     * the AVI InfoFrame. */
+    Infoframes(H, T, &H->Sink, H->Sink.Scdc || T->Yuv420);
 
     /* [10] the lanes. */
     Step(M, 10);
@@ -1274,7 +1353,7 @@ static BOOLEAN AudioMclk(MW_HDMI *H)
 static ULONG AudioSetup(MW_HDMI *H, const MW_TIMING *T)
 {
     PUCHAR c = H->Ctl;
-    ULONG cts = MwAudioCts(T->Clock), v;
+    ULONG cts = MwAudioCts(MwTmdsKhz(T)), v;
     const ULONG all = PKTSCHED_ACR_TX_EN | PKTSCHED_AUDS_TX_EN | PKTSCHED_AMD_TX_EN | PKTSCHED_AUDI_TX_EN;
 
     v = Rd(c, GLOBAL_SWDISABLE);
@@ -1304,6 +1383,56 @@ static ULONG AudioSetup(MW_HDMI *H, const MW_TIMING *T)
 
 /* Every VP0 and window value the mode set is about to write, so that the
  * trace says what was programmed without reading the VOP2 back. */
+static __inline void VopList(MW_HDMI *H, const MW_REGW *L, ULONG N);
+
+/* VP0 as the firmware's Vop2Dxe sets it up on a boot that lights VP0, for
+ * a boot that did not (the panel at home on VP1 or VP2): the overlay with
+ * Esmart0 as layer 1, the mixers and BG_DLY, the AXI and post urgency, ACM
+ * out of bypass, and Esmart0's fixed registers on port 0 with the window
+ * enabled (dual_calc.h MwVp0OvlWrites, MwVp0MiscWrites, MwEsmartWrites).
+ * VpProgram and dp.c then write the timing and the window's address and
+ * size as on any other mode set. Once per start; VP0 in standby, HwLock
+ * held. Does nothing when the firmware had the panel or HDMI on VP0.
+ * Trace: Vp0_Statics. */
+void MwHdmiVp0Statics(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_REGW w[MW_ESMART_WRITES > MW_VP0_OVL_WRITES ? MW_ESMART_WRITES : MW_VP0_OVL_WRITES];
+    MW_REGW en;
+    ULONG n;
+
+    /* VP0 back to RGB after a 4:2:0 HDMI mode, for DisplayPort (dp.c calls
+     * this before its VP0 mode set) as for HDMI. */
+    Vp0Yuv(H, FALSE);
+    if (H->PanelHome == 0 || H->Vp0Ready)
+        return;
+    n = MwVp0OvlWrites(w);
+    VopList(H, w, n);
+    n = MwVp0MiscWrites(w);
+    VopList(H, w, n);
+    /* The size and address here are placeholders the mode set overwrites
+     * before VP0 leaves standby: the firmware's framebuffer, always
+     * entered in the IOMMU. */
+    n = MwEsmartWrites(0, 0, H->FwFb.Width, H->FwFb.Height, H->FwFb.Pitch, H->FwFb.PhysicAddress.LowPart, w);
+    VopList(H, w, n);
+    en = MwEsmartEnable(0, TRUE);
+    VopW(H, en.Off, en.Val);
+    VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP0);
+    H->Vp0Ready = TRUE;
+    MwLog(A, L"Vp0_Statics", 1);
+}
+
+/* GPLL (Which 0) or CPLL (1) in kHz as the CRU has it, 0 if it is not in
+ * normal mode. For dp.c's VP0 pixel clock. */
+ULONG MwHdmiPllKhz(MW_ADAPTER *A, ULONG Which)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (H->Cru == NULL)
+        return 0;
+    return (Which == 0 ? PllRate(H, CRU_GPLL_CON0, 2) : PllRate(H, CRU_CPLL_CON0, 8)) / 1000;
+}
+
 static void LogWritten(MW_ADAPTER *A, const MW_TIMING *T, const MW_VP_REGS *R, ULONG FbAddr, ULONG Pitch)
 {
     MwLog(A, L"Mset_W_DspCtrl", R->DspCtrl);
@@ -1342,6 +1471,7 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
     m.D.C = H->Ctl;
     MwLog(A, L"Mset_Clock", T->Clock);
     MwLog(A, L"Mset_Size", (ULONG)T->HDisplay << 16 | T->VDisplay);
+    MwLog(A, L"Mset_Yuv420", T->Yuv420);
     if (!MwHdmiPowered(A) || !MwTimingUsable(T, 0xFFFFFFFFu)) {
         MwLog(A, L"Mset_Status", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
@@ -1356,6 +1486,7 @@ NTSTATUS MwHdmiModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pi
     /* The PHY is about to be reset: VP0 off its pixel clock and onto the
      * CRU's first, as on every boot before step [4]. */
     DclkToCru(H, 0);
+    MwHdmiVp0Statics(A);        /* only on a boot whose firmware left VP0 alone */
     VpProgram(H, T, FALSE, FbAddr, Pitch, &r);
     st = HdmiSetup(&m, T, &r);
     if (NT_SUCCESS(st) && H->Audio && H->Sink.IsHdmi && H->Sink.BasicAudio) {
@@ -1401,6 +1532,136 @@ ULONG MwHdmiVpRawStatus(MW_ADAPTER *A)
  * never stopped, only VP0 was taken off them. The panel's timing and clock
  * are the firmware's (Tspi3mDsiPanel.c, Vop2IfConfig: CPLL / 15). Trace:
  * Dsi_Step, Dsi_Status. */
+/* Test aid (December 1, 2026): PanelRegDump. A one-time dump of the display
+ * registers as the firmware left them, before this driver changes any, into
+ * the trace key (values D_<block><offset>): the VOP2's system block, the
+ * three ports' overlay and post blocks, Esmart0 and Esmart1, the display
+ * clocks, and with bit 1 the DSI host (0x27D80000). The setting is cleared
+ * before the first read, so a read that faults cannot repeat at every boot. */
+static void DumpRange(MW_ADAPTER *A, PUCHAR Base, WCHAR Block, ULONG From, ULONG To)
+{
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+    WCHAR name[10] = L"D_x0000";
+
+    name[2] = Block;
+    for (ULONG off = From; off <= To; off += 4) {
+        name[3] = hex[(off >> 12) & 0xF];
+        name[4] = hex[(off >> 8) & 0xF];
+        name[5] = hex[(off >> 4) & 0xF];
+        name[6] = hex[off & 0xF];
+        name[7] = 0;
+        MwLog(A, name, Rd(Base, off));
+    }
+}
+
+void MwHdmiPanelRegDump(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG what = MwSetting(A, L"PanelRegDump", 0);
+
+    if (what == 0)
+        return;
+    MwSetSetting(A, L"PanelRegDump", 0);
+    MwLog(A, L"D_Started", what);
+    DumpRange(A, H->Cru, L'C', 0x160, 0x178);           /* VPLL */
+    DumpRange(A, H->Cru, L'C', 0x280, 0x280);           /* MODE_CON0 */
+    DumpRange(A, H->Cru, L'C', CRU_CLKSEL(144), CRU_CLKSEL(148));
+    DumpRange(A, H->Cru, L'C', CRU_GATE(61), CRU_GATE(64));
+    DumpRange(A, H->Vop, L'V', 0x000, 0x0FC);
+    /* The interfaces' port selects (MIPI0 0x180, HDMI0 0x184, eDP0 0x188,
+     * DP0 0x18C), which the first dumps of December 1 lacked. */
+    DumpRange(A, H->Vop, L'V', 0x180, 0x19C);
+    DumpRange(A, H->Vop, L'V', 0x600, 0x61C);
+    DumpRange(A, H->Vop, L'V', 0x620, 0x67C);           /* VP0's mixers and BG_MIX_CTRL */
+    DumpRange(A, H->Vop, L'V', 0x700, 0x71C);
+    DumpRange(A, H->Vop, L'V', 0x720, 0x77C);
+    DumpRange(A, H->Vop, L'V', 0x800, 0x81C);
+    DumpRange(A, H->Vop, L'V', 0xC00, 0xC7C);
+    DumpRange(A, H->Vop, L'V', 0xCD0, 0xCD0);           /* VP0_ACM_CTRL */
+    DumpRange(A, H->Vop, L'V', 0xCF0, 0xCF0);           /* VP0 status */
+    DumpRange(A, H->Vop, L'V', 0xD00, 0xD7C);
+    DumpRange(A, H->Vop, L'V', 0xDD0, 0xDD0);
+    DumpRange(A, H->Vop, L'V', 0xDF0, 0xDF0);
+    DumpRange(A, H->Vop, L'V', 0xE00, 0xE7C);
+    DumpRange(A, H->Vop, L'V', 0x1800, 0x187C);
+    DumpRange(A, H->Vop, L'V', 0x18D8, 0x18D8);         /* Esmart0 alpha map */
+    DumpRange(A, H->Vop, L'V', 0x18F0, 0x18FC);         /* Esmart0 port select, delay */
+    DumpRange(A, H->Vop, L'V', 0x1A00, 0x1A7C);
+    DumpRange(A, H->Vop, L'V', 0x1AD8, 0x1AD8);
+    DumpRange(A, H->Vop, L'V', 0x1AF0, 0x1AFC);         /* Esmart1 port select, delay */
+    MwLog(A, L"D_VopDone", 1);
+    if (what & 2) {
+        PUCHAR dsi = MapOne(0x27D80000u, PAGE_SIZE);
+        if (dsi != NULL) {
+            DumpRange(A, dsi, L'S', 0x000, 0x03C);
+            DumpRange(A, dsi, L'S', 0x100, 0x13C);
+            DumpRange(A, dsi, L'S', 0x200, 0x21C);
+            DumpRange(A, dsi, L'S', 0x300, 0x34C);
+            DumpRange(A, dsi, L'S', 0x400, 0x43C);
+            MmUnmapIoSpace(dsi, PAGE_SIZE);
+        }
+        MwLog(A, L"D_DsiDone", dsi != NULL);
+    }
+}
+
+/* Test aid (December 1, 2026): PanelDclkDiv. The Vita Pro's panel wants
+ * 140.02 MHz and the firmware gives it CPLL / 8 = 125 MHz (53.6 Hz); the
+ * vendor kernel runs it from VPLL at the exact rate. With PanelDclkDiv n
+ * (2..64) dclk_vp0_src becomes CPLL / n at start and on every restore, for
+ * example 7 = 142.86 MHz. Unset or 0: the firmware's divider, as before.
+ * Trace: Panel_Clksel145 (before), Panel_Clksel145Now, Panel_DclkDiv. */
+static ULONG gPanelDclkDiv;
+
+void MwHdmiPanelDclk(MW_ADAPTER *A, ULONG Div)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    gPanelClksel145 = Rd(H->Cru, CRU_CLKSEL(145)) & 0x7FF;
+    MwLog(A, L"Panel_Clksel145", gPanelClksel145);
+    MwLog(A, L"Panel_VpllCon0", Rd(H->Cru, 0x160));
+    MwLog(A, L"Panel_VpllCon1", Rd(H->Cru, 0x164));
+    MwLog(A, L"Panel_VpllCon6", Rd(H->Cru, 0x178));
+    MwLog(A, L"Panel_Clksel147", Rd(H->Cru, CRU_CLKSEL(147)));
+    if (Div < 2 || Div > 64)
+        Div = 0;
+    gPanelDclkDiv = Div;
+    MwLog(A, L"Panel_DclkDiv", Div);
+    if (Div == 0)
+        return;
+    Wr(H->Cru, CRU_CLKSEL(145), (0xFFu << 16) | (Div - 1));     /* the divider alone */
+    gPanelClksel145 = (gPanelClksel145 & 0x700) | (Div - 1);
+    Us(2000);
+    MwLog(A, L"Panel_Clksel145Now", Rd(H->Cru, CRU_CLKSEL(145)));
+}
+
+/* Is dclk_vp0_src on VPLL now (CLKSEL_CON145 [10:8] = 2): the panel on
+ * VP0 with the firmware's exact 140 MHz. dp.c's VP1 path retunes VPLL and
+ * must not run then. */
+BOOLEAN MwHdmiPanelOnVpll(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    return H->Cru != NULL && ((Rd(H->Cru, CRU_CLKSEL(145)) >> 8) & 7) == MW_DCLK_VPLL;
+}
+
+/* Test aid for a panel at home on VP1 or VP2: PanelLayerSel, when set,
+ * is written to that port's OVL_LAYER_SEL at start (0xfff2 is what the
+ * firmware writes: Esmart1 alone as layer 0; 0xff21 would put the never
+ * enabled Cluster1 under it, as VP0 has Cluster0 under Esmart0). For a
+ * firmware whose logo is blank while Windows still starts: one restart
+ * per try instead of one card trip. Trace: Panel_LayerSel. */
+void MwHdmiPanelLayerSel(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG v = MwSetting(A, L"PanelLayerSel", 0xFFFFFFFFu);
+
+    if (v == 0xFFFFFFFFu || H->Vop == NULL || (H->PanelHome != 1 && H->PanelHome != 2))
+        return;
+    VopW(H, MW_OVL_LAYER_SEL(H->PanelHome), v & 0xFFFF);
+    VopW(H, VOP_CFG_DONE, MwCfgDone(H->PanelHome));
+    MwLog(A, L"Panel_LayerSel", v & 0xFFFF);
+}
+
 NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -1412,7 +1673,15 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
         MwLog(A, L"Dsi_Status", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
     }
+    /* The panel at home on VP1 or VP2 never left it: VP0 is not given to
+     * MIPI0 (hpd.c does not ask; this is the belt to those braces). */
+    if (H->PanelHome != 0) {
+        MwLog(A, L"Dsi_Status", (ULONG)STATUS_NOT_SUPPORTED);
+        return STATUS_NOT_SUPPORTED;
+    }
     div = (1000000 + H->Panel.Clock - 1) / H->Panel.Clock;
+    if (gPanelDclkDiv != 0)
+        div = gPanelDclkDiv;
     MwVpRegs(&H->Panel, TRUE, &r);
     LogWritten(A, &H->Panel, &r, FbAddr, Pitch);
     MwLog(A, L"Dsi_Step", 1);
@@ -1425,9 +1694,13 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     return STATUS_SUCCESS;
 }
 
-/* ---- HdmiExtend: the panel on VP2 (dual_calc.h, docs/DUAL-DISPLAY.md) ----
+/* ---- HdmiExtend: the panel on its second port (dual_calc.h, docs/DUAL-DISPLAY.md) ----
  *
- * What Linux runs on this board while HDMI is on VP0: the panel's MIPI0 on
+ * The second port is H->PanelPort: VP2 on the TaishanPi 3M, VP1 on the
+ * Vita Pro (hpd.c KnownPanel, HdmiExtendPort). The functions keep their
+ * VP2 names; everything below that says VP2 is that port.
+ *
+ * What Linux runs on the TaishanPi 3M while HDMI is on VP0: the panel's MIPI0 on
  * VP2, dclk_vp2 = CPLL / 15, one Esmart window on VP2 (Esmart1 here: the
  * vendor kernel used Esmart2, mainline allows Esmart0..3 on VP2, and
  * Esmart1 is on AXI bus 0 like Esmart0, so the IOMMU setup scanout.c
@@ -1436,12 +1709,14 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
  * everywhere in this file the VOP2 is written, never read back, except
  * the interrupt raw status the firmware itself polls for DSP_HOLD_VALID. */
 
-#define VOP_VP2_INT_CLR         0x0C4
-#define VOP_VP2_INT_RAW         0x0CC
-#define VOP_LINE_FLAG2          0x078
-#define VP2_BASE                0xE00
-#define VOP_CFG_DONE_VP2        0x00048004u
-#define DUAL_ESMART             1u      /* Esmart1 */
+/* The second port's registers (dual_calc.h MW_VP_*): VP2 0xC4, 0xCC, 0x78,
+ * 0xE00 and CFG_DONE 0x00048004; VP1 0xB4, 0xBC, 0x74, 0xD00, 0x00028002. */
+#define VOP_VP2_INT_CLR         MW_VP_INT_CLR(H->PanelPort)
+#define VOP_VP2_INT_RAW         MW_VP_INT_RAW(H->PanelPort)
+#define VOP_LINE_FLAG2          MW_VP_LINE_FLAG(H->PanelPort)
+#define VP2_BASE                MW_VP_BASE(H->PanelPort)
+#define VOP_CFG_DONE_VP2        MwCfgDone(H->PanelPort)
+#define DUAL_ESMART             1u      /* Esmart1, on VP1 or VP2 */
 
 static __inline void VopList(MW_HDMI *H, const MW_REGW *L, ULONG N)
 {
@@ -1489,7 +1764,18 @@ NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN From
         MwLog(A, L"Dual_P2Status", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
     }
-    MwVpRegsPort(T, TRUE, 2, &r);
+    if (H->PanelPort != 1 && H->PanelPort != 2) {
+        MwLog(A, L"Dual_P2Status", (ULONG)STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Already there, lit by the firmware, on its own clock (VPLL on the
+     * Vita Pro): nothing to move, and CPLL / n must not replace its clock. */
+    if (H->PanelHome != 0) {
+        MwLog(A, L"Dual_P2Status", (ULONG)STATUS_NOT_SUPPORTED);
+        return STATUS_NOT_SUPPORTED;
+    }
+    MwLog(A, L"Dual_P2Port", H->PanelPort);
+    MwVpRegsPort(T, TRUE, H->PanelPort, &r);
     /* CPLL as the CRU has it (the firmware takes 1 GHz for granted). */
     cpll = PllRate(H, CRU_CPLL_CON0, 8) / 1000;
     if (cpll == 0)
@@ -1504,7 +1790,7 @@ NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN From
     MwLog(A, L"Dual_P2Step", 2);
     {
         MW_REGW c[MW_DCLK_WRITES];
-        n = MwDclkWrites(2, MW_DCLK_CPLL, div, c);
+        n = MwDclkWrites(H->PanelPort, MW_DCLK_CPLL, div, c);
         for (ULONG i = 0; i < n; i++)
             Wr(H->Cru, c[i].Off, c[i].Val);
         Us(2000);
@@ -1513,9 +1799,9 @@ NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN From
     /* The overlay (Esmart1 as VP2's one layer, the mixers, BG_DLY) and the
      * window on the panel's framebuffer, enabled last. */
     MwLog(A, L"Dual_P2Step", 3);
-    n = MwOvlWrites(2, MwEsmartLayerId(DUAL_ESMART, 2), w);
+    n = MwOvlWrites(H->PanelPort, MwEsmartLayerId(DUAL_ESMART, H->PanelPort), w);
     VopList(H, w, n);
-    n = MwEsmartWrites(DUAL_ESMART, 2, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
+    n = MwEsmartWrites(DUAL_ESMART, H->PanelPort, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
     VopList(H, w, n);
     en = MwEsmartEnable(DUAL_ESMART, TRUE);
     VopW(H, en.Off, en.Val);
@@ -1565,13 +1851,70 @@ void MwHdmiVp2Park(MW_ADAPTER *A)
     MW_REGW w[MW_OVL_WRITES], en;
     ULONG n;
 
-    if (!MwHdmiPowered(A))
+    if (!MwHdmiPowered(A) || (H->PanelPort != 1 && H->PanelPort != 2) || H->PanelHome != 0)
         return;
     VopW(H, VOP_MIPI0_IF_CTRL, MW_IF_CFG_DONE_IMD | MW_IF_PIN_POL(3));
     MwLog(A, L"Dual_ParkHold", Vp2Standby(H));
     en = MwEsmartEnable(DUAL_ESMART, FALSE);
     VopW(H, en.Off, en.Val);
-    n = MwOvlWrites(2, 0xF, w);
+    n = MwOvlWrites(H->PanelPort, 0xF, w);
     VopList(H, w, n);
     VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
+}
+
+/* DpRegDump (a setting, cleared before the first read): the DisplayPort
+ * picture's registers right after its stream is enabled, to compare with
+ * Android's capture of a working DP picture on this handheld (December 1,
+ * 2026: display/panel-60hz/android-dp, regmap-27e40000.dp.txt and
+ * vop2-active-regs.txt). Blocks: P the DP controller (Android's ranges
+ * inside the 4 KB Mali maps), W the VOP (system, interface muxes, overlay,
+ * VP0, VP1, Esmart0 and Esmart1), K the CRU (VPLL, CLKSEL144-148, gates
+ * 61-64), M the USBDP PHY lane mux, G the VO1 GRF. */
+void MwDpRegDump(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+
+    if (MwSetting(A, L"DpRegDump", 0) == 0)
+        return;
+    MwSetSetting(A, L"DpRegDump", 0);
+    MwLog(A, L"DD_Started", 1);
+    if (D->Ctl != NULL) {
+        DumpRange(A, D->Ctl, L'P', 0x000, 0x008);
+        DumpRange(A, D->Ctl, L'P', 0x100, 0x108);
+        DumpRange(A, D->Ctl, L'P', 0x200, 0x22C);
+        DumpRange(A, D->Ctl, L'P', 0x300, 0x330);
+        DumpRange(A, D->Ctl, L'P', 0x400, 0x400);
+        DumpRange(A, D->Ctl, L'P', 0x500, 0x510);
+        DumpRange(A, D->Ctl, L'P', 0x600, 0x840);
+        DumpRange(A, D->Ctl, L'P', 0xA00, 0xA18);
+        DumpRange(A, D->Ctl, L'P', 0xB00, 0xB14);
+        DumpRange(A, D->Ctl, L'P', 0xD00, 0xD0C);
+        DumpRange(A, D->Ctl, L'P', 0xE00, 0xE18);
+    }
+    if (H->Vop != NULL) {
+        DumpRange(A, H->Vop, L'W', 0x000, 0x0FC);
+        DumpRange(A, H->Vop, L'W', 0x180, 0x19C);
+        DumpRange(A, H->Vop, L'W', 0x600, 0x6FC);
+        DumpRange(A, H->Vop, L'W', 0xC00, 0xCFC);
+        DumpRange(A, H->Vop, L'W', 0xD00, 0xDFC);
+        DumpRange(A, H->Vop, L'W', 0x1800, 0x18FC);
+        DumpRange(A, H->Vop, L'W', 0x1A00, 0x1AFC);
+        /* TripleDisplay: VP2's overlay, VP2 and Esmart2 as well. */
+        if (D->Vp == MW_DP_TRI_VP) {
+            DumpRange(A, H->Vop, L'W', 0x800, 0x87C);
+            DumpRange(A, H->Vop, L'W', 0xE00, 0xEFC);
+            DumpRange(A, H->Vop, L'W', 0x1C00, 0x1CFC);
+        }
+    }
+    if (H->Cru != NULL) {
+        DumpRange(A, H->Cru, L'K', 0x160, 0x178);
+        DumpRange(A, H->Cru, L'K', CRU_CLKSEL(144), CRU_CLKSEL(148));
+        DumpRange(A, H->Cru, L'K', CRU_GATE(61), CRU_GATE(64));
+    }
+    if (D->Pma != NULL)
+        DumpRange(A, D->Pma, L'M', 0x280, 0x290);
+    if (D->Grf != NULL)
+        DumpRange(A, D->Grf, L'G', 0x000, 0x02C);
+    MwLog(A, L"DD_Done", 1);
 }
