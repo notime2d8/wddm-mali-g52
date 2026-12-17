@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:00:00 -0600
+Subject: [PATCH 6/7] zink: Windows WGL dual-blend workaround for Heaven and
+ Valley
+
+WGL makes Zink with no driconf config, so Unigine Heaven and Valley lost
+the dual_color_blend_by_location workaround for their atmosphere pass.
+As in Panfrost, a variable of the option's name decides, otherwise the
+executable's name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/zink/zink_screen.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index a58378be..f39adda1 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -50,6 +50,8 @@
+ #include "util/bitscan.h"
+ #include "util/u_qsort.h"
+ #include "util/xmlconfig.h"
++#include "util/os_misc.h"
++#include "util/u_process.h"
+ 
+ #include "util/u_cpu_detect.h"
+ 
+@@ -3820,6 +3822,23 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
+       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
+    }
++#ifdef _WIN32
++   /* WGL makes zink with no config, and driconf matches executables
++    * case-sensitively anyway, so Heaven.exe and Valley.exe lost the
++    * workaround for their second blend output written at location 1 (the
++    * atmosphere pass then blended the scene to black). As Panfrost here: a
++    * variable of the option's name decides, otherwise the executable. */
++   if (!config) {
++      const char *dual = os_get_option("dual_color_blend_by_location");
++      if (dual) {
++         screen->driconf.dual_color_blend_by_location = debug_parse_bool_option(dual, false);
++      } else {
++         const char *exe = util_get_process_name();
++         if (exe && (!_stricmp(exe, "heaven.exe") || !_stricmp(exe, "valley.exe")))
++            screen->driconf.dual_color_blend_by_location = true;
++      }
++   }
++#endif
+ 
+    simple_mtx_lock(&instance_lock);
+    if (++instance_refcount == 1) {
