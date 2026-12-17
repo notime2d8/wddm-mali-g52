@@ -353,11 +353,142 @@ void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
     FlushRange(Gpu, Va, (ULONG64)Pages << PAGE_SHIFT);
 }
 
+/* Panfrost panfrost_mmu_enable/disable: flush the previous translation
+ * before installing the new root, and use the legacy LPAE mode. The
+ * caller synchronizes with submit/interrupt. AS0 uses its original path.
+ * The budget is per command and applies even when called at DIRQL. It was
+ * 50 us: with the GPU busy (Heaven) flushes of idle slots ran over it and
+ * the slots were quarantined one by one (Vita 2026-12-14). Panfrost waits
+ * far longer; a command normally ends within the first read. */
+static BOOLEAN VirtualAsCommand(MK_GPU *Gpu, ULONG Base, ULONG Command)
+{
+    enum { MK_AS_COMMAND_US = 1000 };
+
+    if (!Poll(Gpu, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, MK_AS_COMMAND_US))
+        return FALSE;
+    MK_WR(Gpu, Base + AS_COMMAND, Command);
+    return Poll(Gpu, Base + AS_STATUS, AS_STATUS_ACTIVE, 0, MK_AS_COMMAND_US);
+}
+
+/* No command in flight on the slot. */
+BOOLEAN MkAsIdle(MK_GPU *Gpu, ULONG As)
+{
+    return !(MK_RD(Gpu, AS_REG(As) + AS_STATUS) & AS_STATUS_ACTIVE);
+}
+
+static BOOLEAN VirtualAsFlush(MK_GPU *Gpu, ULONG Base, ULONG Command)
+{
+    MK_WR(Gpu, Base + AS_LOCKADDR_LO, 34); /* 2^35 bytes, starting at zero */
+    MK_WR(Gpu, Base + AS_LOCKADDR_HI, 0);
+    return VirtualAsCommand(Gpu, Base, AS_COMMAND_LOCK) &&
+           VirtualAsCommand(Gpu, Base, Command);
+}
+
+BOOLEAN MkAsFlush(MK_GPU *Gpu, ULONG As)
+{
+    ULONG base = AS_REG(As);
+
+    return VirtualAsFlush(Gpu, base, AS_COMMAND_FLUSH_PT) &&
+           VirtualAsCommand(Gpu, base, AS_COMMAND_UNLOCK);
+}
+
+static void VirtualAsSetRoot(MK_GPU *Gpu, ULONG Base, ULONG64 RootPa)
+{
+    MK_WR(Gpu, Base + AS_TRANSTAB_LO, RootPa ? ((ULONG)RootPa | 7u) : 0);
+    MK_WR(Gpu, Base + AS_TRANSTAB_HI, (ULONG)(RootPa >> 32));
+    MK_WR(Gpu, Base + AS_MEMATTR_LO, RootPa ? 0x00888d88u : 0);
+    MK_WR(Gpu, Base + AS_MEMATTR_HI, 0);
+    MK_WR(Gpu, Base + AS_TRANSCFG_LO, 0);
+    MK_WR(Gpu, Base + AS_TRANSCFG_HI, 0);
+}
+
+BOOLEAN MkAsProgram(MK_GPU *Gpu, ULONG As, ULONG64 RootPa)
+{
+    ULONG base = AS_REG(As);
+
+    if (!VirtualAsFlush(Gpu, base, AS_COMMAND_FLUSH_MEM))
+        return FALSE;
+    VirtualAsSetRoot(Gpu, base, RootPa);
+    return VirtualAsCommand(Gpu, base, AS_COMMAND_UPDATE) &&
+           VirtualAsCommand(Gpu, base, AS_COMMAND_UNLOCK);
+}
+
+/* Program an idle slot without waiting at DIRQL. Step is the next
+ * command to issue. A subsequent call observes completion even for UNLOCK. */
+BOOLEAN MkAsProgramStep(MK_GPU *Gpu, ULONG As, ULONG64 RootPa, ULONG *Step)
+{
+    static const ULONG commands[] = {
+        AS_COMMAND_LOCK, AS_COMMAND_FLUSH_MEM, AS_COMMAND_UPDATE, AS_COMMAND_UNLOCK
+    };
+    const ULONG base = AS_REG(As);
+
+    while (!(MK_RD(Gpu, base + AS_STATUS) & AS_STATUS_ACTIVE)) {
+        if (*Step == sizeof(commands) / sizeof(commands[0]))
+            return TRUE;
+        if (*Step == 0) {
+            MK_WR(Gpu, base + AS_LOCKADDR_LO, 34);
+            MK_WR(Gpu, base + AS_LOCKADDR_HI, 0);
+        } else if (*Step == 2) {
+            VirtualAsSetRoot(Gpu, base, RootPa);
+        }
+        MK_WR(Gpu, base + AS_COMMAND, commands[(*Step)++]);
+    }
+    return FALSE;
+}
+
+static ULONG VirtualAsFaultMask(ULONG As)
+{
+    return (1u << As) | (1u << (16 + As));
+}
+
+void MkAsMaskFault(MK_GPU *Gpu, ULONG As)
+{
+    ULONG mask = VirtualAsFaultMask(As);
+
+    MK_WR(Gpu, MMU_INT_MASK, MK_RD(Gpu, MMU_INT_MASK) & ~mask);
+}
+
+void MkAsUnmaskFault(MK_GPU *Gpu, ULONG As)
+{
+    ULONG mask = VirtualAsFaultMask(As);
+
+    /* Consume any stale fault from the previous binding before rearming. */
+    MK_WR(Gpu, MMU_INT_CLEAR, mask);
+    MK_WR(Gpu, MMU_INT_MASK, MK_RD(Gpu, MMU_INT_MASK) | mask);
+}
+
+ULONG MkAsTakeFault(MK_GPU *Gpu, ULONG As)
+{
+    ULONG mask = VirtualAsFaultMask(As);
+    ULONG bits = MK_RD(Gpu, MMU_INT_RAWSTAT) & mask;
+
+    if (bits) {
+        ULONG base = AS_REG(As);
+
+        Gpu->LastMmuFault = MK_RD(Gpu, base + AS_FAULTSTATUS);
+        Gpu->LastFaultAddress = MK_RD(Gpu, base + AS_FAULTADDRESS_LO) |
+                                ((ULONG64)MK_RD(Gpu, base + AS_FAULTADDRESS_HI) << 32);
+        MK_WR(Gpu, MMU_INT_CLEAR, bits);
+    }
+    return bits;
+}
+
+BOOLEAN MkJobWaitIdle(MK_GPU *Gpu, ULONG Slot)
+{
+    /* Panfrost JOB_INT_JS_STATE reports CURRENT and NEXT separately. */
+    return Poll(Gpu, JOB_INT_JS_STATE, (1u << Slot) | (1u << (16 + Slot)), 0, 50);
+}
+
 /* ---- jobs ---- */
 
 void MkJobStart(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag)
 {
-    ULONG cfg = 0 /* AS0 */ | JS_CONFIG_THREAD_PRI(8) |
+    MkJobStartAs(Gpu, Slot, Jc, ChainFlag, 0);
+}
+
+void MkJobStartAs(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag, ULONG As)
+{
+    ULONG cfg = As | JS_CONFIG_THREAD_PRI(8) |
                 JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
                 (ChainFlag ? JS_CONFIG_JOB_CHAIN_FLAG : 0);
 
@@ -419,6 +550,11 @@ ULONG64 MkJobTail(MK_GPU *Gpu, ULONG Slot)
  * pending, so a wrong line order in the DSDT costs nothing. */
 BOOLEAN MkIsr(MK_GPU *Gpu)
 {
+    return MkIsrAs(Gpu, 0);
+}
+
+BOOLEAN MkIsrAs(MK_GPU *Gpu, ULONG As)
+{
     ULONG j, m, g;
 
     if (!Gpu->Ready)
@@ -433,9 +569,13 @@ BOOLEAN MkIsr(MK_GPU *Gpu)
         InterlockedOr(&Gpu->JobIrqStatus, (LONG)j);
     }
     if (m != 0) {
-        Gpu->LastMmuFault = MK_RD(Gpu, AS0 + AS_FAULTSTATUS);
-        Gpu->LastFaultAddress = MK_RD(Gpu, AS0 + AS_FAULTADDRESS_LO) |
-                                ((ULONG64)MK_RD(Gpu, AS0 + AS_FAULTADDRESS_HI) << 32);
+        if (As != 0) {
+            (void)MkAsTakeFault(Gpu, As);
+        } else {
+            Gpu->LastMmuFault = MK_RD(Gpu, AS0 + AS_FAULTSTATUS);
+            Gpu->LastFaultAddress = MK_RD(Gpu, AS0 + AS_FAULTADDRESS_LO) |
+                                    ((ULONG64)MK_RD(Gpu, AS0 + AS_FAULTADDRESS_HI) << 32);
+        }
         MK_WR(Gpu, MMU_INT_CLEAR, m);
         InterlockedOr(&Gpu->MmuIrqStatus, (LONG)m);
     }

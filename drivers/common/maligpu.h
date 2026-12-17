@@ -34,6 +34,8 @@
 #define GPU_FAULT_STATUS        0x03C
 #define GPU_FAULT_ADDRESS_LO    0x040
 #define GPU_AFBC_FEATURES       0x04C
+#define GPU_TIMESTAMP_LO        0x098
+#define GPU_TIMESTAMP_HI        0x09C
 #define GPU_THREAD_MAX_THREADS  0x0A0
 #define GPU_THREAD_MAX_WORKGROUP_SIZE 0x0A4
 #define GPU_THREAD_MAX_BARRIER_SIZE 0x0A8
@@ -61,6 +63,8 @@
 
 #define GPU_CMD_SOFT_RESET      0x01
 #define GPU_CMD_HARD_RESET      0x02
+#define GPU_CMD_CYCLE_COUNT_START 0x05
+#define GPU_CMD_CYCLE_COUNT_STOP  0x06
 #define GPU_IRQ_FAULT           (1u << 0)
 #define GPU_IRQ_MULTIPLE_FAULT  (1u << 7)
 #define GPU_IRQ_RESET_COMPLETED (1u << 8)
@@ -115,6 +119,7 @@
 #define MMU_INT_MASK            0x2008
 #define MMU_INT_STAT            0x200C
 #define AS0                     0x2400
+#define AS_REG(n)               (AS0 + ((n) << 6))
 #define AS_TRANSTAB_LO          0x00
 #define AS_TRANSTAB_HI          0x04
 #define AS_MEMATTR_LO           0x08
@@ -130,7 +135,9 @@
 #define AS_TRANSCFG_HI          0x34
 #define AS_COMMAND_UPDATE       0x01
 #define AS_COMMAND_LOCK         0x02
+#define AS_COMMAND_UNLOCK       0x03
 #define AS_COMMAND_FLUSH_PT     0x04
+#define AS_COMMAND_FLUSH_MEM    0x05
 #define AS_STATUS_ACTIVE        0x01
 
 /* ---- the GPU virtual address space, as Linux Panfrost lays it out ---- */
@@ -207,6 +214,15 @@ void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
 /* Jobs: start a chain on a slot without waiting; collect its done (bit
  * slot) and error (bit 16 + slot) status, from the ISR or the raw register. */
 void MkJobStart(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag);
+void MkJobStartAs(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag, ULONG As);
+BOOLEAN MkAsProgram(MK_GPU *Gpu, ULONG As, ULONG64 RootPa);
+BOOLEAN MkAsProgramStep(MK_GPU *Gpu, ULONG As, ULONG64 RootPa, ULONG *Step);
+BOOLEAN MkAsFlush(MK_GPU *Gpu, ULONG As);
+BOOLEAN MkAsIdle(MK_GPU *Gpu, ULONG As);
+void MkAsMaskFault(MK_GPU *Gpu, ULONG As);
+void MkAsUnmaskFault(MK_GPU *Gpu, ULONG As);
+ULONG MkAsTakeFault(MK_GPU *Gpu, ULONG As);
+BOOLEAN MkJobWaitIdle(MK_GPU *Gpu, ULONG Slot);
 ULONG MkJobTakeStatus(MK_GPU *Gpu, ULONG Slot);
 ULONG MkJobSlotStatus(MK_GPU *Gpu, ULONG Slot);
 ULONG MkJobRawStat(MK_GPU *Gpu);       /* JOB_INT_RAWSTAT, not acknowledged */
@@ -224,3 +240,4 @@ ULONG64 MkJobTail(MK_GPU *Gpu, ULONG Slot);
 
 /* One handler for all three lines; claims whatever is pending. */
 BOOLEAN MkIsr(MK_GPU *Gpu);
+BOOLEAN MkIsrAs(MK_GPU *Gpu, ULONG As);

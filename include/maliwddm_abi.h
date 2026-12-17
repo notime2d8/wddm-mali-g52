@@ -33,6 +33,19 @@ typedef __int32 mw_s32;
 #define MW_ALLOC_CPU            0x8     /* with MW_ALLOC_CACHED: only the CPU reads and writes it
                                          * (dxgkrnl's shadow and staging surfaces), so nothing
                                          * has to be invalidated. Set by maliwddm alone. */
+#define MW_ALLOC_ONDEMAND       0x10    /* no CPU address until it is locked, and none again after
+                                         * the unlock (DXGK CpuVisibleOnDemand). Without it VidMm
+                                         * reserves 32 MB of the process's address space for every
+                                         * allocation, however small (x1-diag K1, November 30,
+                                         * 2026): 49 buffers filled a 32-bit process. maliwddm
+                                         * 7.11.45 and later; ignored by older ones. */
+#define MW_ALLOC_SCANOUT        0x20    /* a shared surface the UMD laid out so the display
+                                         * controller can read it: one 32-bit RGBA or BGRA level,
+                                         * linear, rows at Pitch, Width x Height. With the
+                                         * DirectFlip setting on, maliwddm enters it in a scan-out
+                                         * slot like a primary, so that a direct flip to it is
+                                         * scanned out. Format is D3DDDIFMT_A8R8G8B8 (BGRA) or
+                                         * D3DDDIFMT_A8B8G8R8 (RGBA). Ignored by older KMDs. */
 
 typedef struct _MW_ALLOCATION_INFO {
     mw_u32 Version;                     /* MW_ABI_VERSION */
@@ -47,15 +60,50 @@ typedef struct _MW_ALLOCATION_INFO {
 
 /* A render's command buffer is a sequence of these. */
 #define MW_CMD_JOB              1       /* run one job chain, wait for it */
+#define MW_CMD_JOB_TIMESTAMP    2       /* keep the timestamp counter active during this chain */
+
+/* Flags in MW_COMMAND.Type, above the kind (MW_CMD_TYPE_MASK).
+ *
+ * MW_CMD_FLAG_OVERLAP (maliwddm 7.11.47.2774 and later, only while
+ * MW_UMD_FLAG_SLOT_OVERLAP is handed out; an older KMD fails the render
+ * with STATUS_INVALID_PARAMETER): this chain may start on its slot while
+ * the chain of an EARLIER submission still runs on the other slot. The UMD
+ * promises that it neither reads what that earlier chain writes nor writes
+ * what it reads. For a vertex/tiler chain that means above all its own
+ * tiler heap: Panfrost resets a heap to its bottom in every batch
+ * (pan_jm.c jm_emit_tiler_desc), so a tiler chain on the heap a fragment
+ * chain is still reading overwrites that chain's polygon lists. The chains
+ * of one render still run one after another, in order (docs/PERF.md,
+ * "Two job slots"). */
+#define MW_CMD_TYPE_MASK        0xFFu
+#define MW_CMD_FLAG_OVERLAP     0x100u
 
 typedef struct _MW_COMMAND {
-    mw_u32 Type;                        /* MW_CMD_* */
+    mw_u32 Type;                        /* MW_CMD_* | MW_CMD_FLAG_* */
     mw_u32 Slot;                        /* 0: fragment, 1: vertex/tiler/compute */
     mw_u64 Jc;                          /* GPU address of the first job header */
 } MW_COMMAND;
 
 /* At most this many commands per render; also the DMA buffer private data. */
 #define MW_MAX_COMMANDS         32
+
+#define MW_VCONTEXT_MAGIC       0x3143564du /* MVC1 */
+#define MW_VSUBMIT_MAGIC        0x3153564du /* MVS1 */
+
+typedef struct {
+    mw_u32 Magic, AbiVersion;
+} MW_VCONTEXT_CREATE;
+
+typedef struct {
+    mw_u32 Magic, Count;
+    MW_COMMAND Commands[MW_MAX_COMMANDS]; /* send only Count entries */
+} MW_VSUBMIT;
+
+/* MW_UMD_ADAPTER_INFO.VirtualMode bits. MW_VIRTUAL_TIMESTAMP: a virtual
+ * submission's commands may also be MW_CMD_JOB_TIMESTAMP (7.11.47.2833 and
+ * later); without it, MW_CMD_JOB only. */
+#define MW_VIRTUAL_ADDRESSING   0x1u
+#define MW_VIRTUAL_TIMESTAMP    0x2u
 
 /* Escapes (D3DKMTEscape, private driver data starts with the code). */
 #define MW_ESCAPE_ALLOC_INFO    1
@@ -118,7 +166,64 @@ typedef struct _MW_ESCAPE_VDEC_EXPORT_DATA {
     mw_u32 Reserved;
 } MW_ESCAPE_VDEC_EXPORT_DATA;
 
+/* A resident MW_ALLOC_CACHED allocation's bytes, copied by the KMD into the
+ * caller's memory: the frame a Vulkan window present was copied into on the
+ * GPU, for a process with no Direct3D runtime (GDI shows it). The KMD
+ * invalidates the CPU caches for the bytes it reads, as it does before a
+ * blt present from such an allocation, and copies at memory speed, in
+ * native code whatever the process's architecture; the UMD never maps the
+ * allocation. hAllocation 0 with Size 0 only asks whether the KMD knows the
+ * escape (STATUS_SUCCESS). Refused for an allocation that is not
+ * MW_ALLOC_CACHED, is MW_ALLOC_CPU or MW_ALLOC_PRIMARY, is not resident, or
+ * is smaller than Offset + Size. A KMD without it fails the escape. */
+#define MW_ESCAPE_READ          11
+typedef struct _MW_ESCAPE_READ_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_READ */
+    mw_u32 hAllocation;                 /* in: D3DKMT allocation handle */
+    mw_u64 Offset;                      /* in: the first byte, in the allocation */
+    mw_u64 Size;                        /* in: bytes */
+    mw_u64 Dst;                         /* in: Size writable bytes in the calling process */
+} MW_ESCAPE_READ_DATA;
+
+/* Read the live GPU system timestamp in ticks. GPU-info includes a
+ * timestamp snapshot and its frequency when the Vulkan timestamp ABI is
+ * available. Older KMDs may include the frequency alone for GL. Since
+ * 7.11.47.2742 that frequency is the timestamp's rate as measured against
+ * CNTVCT_EL0, not CNTFRQ_EL0 (drivers/maliwddm/timestamp.h). */
+#define MW_ESCAPE_TIMESTAMP     12
+typedef struct _MW_ESCAPE_TIMESTAMP_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_TIMESTAMP */
+    mw_u32 Reserved;                    /* in: zero (MW_TIMESTAMP_DIAG: the struct below) */
+    mw_u64 Cycles;                      /* out: GPU system timestamp */
+} MW_ESCAPE_TIMESTAMP_DATA;
+
+/* Reserved = MW_TIMESTAMP_DIAG (7.11.47.2742 and later; 2740 refuses it with
+ * STATUS_INVALID_PARAMETER): the same read, with the measurement behind
+ * it, for the device check. */
+#define MW_TIMESTAMP_DIAG       1
+typedef struct _MW_ESCAPE_TIMESTAMP_DIAG_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_TIMESTAMP */
+    mw_u32 Mode;                        /* in: MW_TIMESTAMP_DIAG */
+    mw_u64 Cycles;                      /* out: GPU TIMESTAMP, as for Reserved 0 */
+    mw_u64 CpuTicks;                    /* out: CNTVCT_EL0, read right after */
+    mw_u64 CpuHz;                       /* out: CNTFRQ_EL0 */
+    mw_u64 GpuHz;                       /* out: the measured rate (0 until measured) */
+    mw_u64 AnchorCycles;                /* out: the pair the rate is measured from */
+    mw_u64 AnchorCpuTicks;
+    mw_u64 WaitTicks;                   /* out: CNTVCT ticks this read waited for ACTIVE */
+    mw_u32 Flags;                       /* out: MW_TS_FLAG_* (timestamp.h) */
+    mw_u32 Refs;                        /* out: counter holders after the read (1 = a chain) */
+    mw_u32 ActiveSeen;                  /* out: counts since StartDevice */
+    mw_u32 ActiveTimeouts;
+    mw_u32 Starts;
+    mw_u32 Reanchors;
+    mw_u32 Underflows;
+    mw_u32 Reserved2;
+} MW_ESCAPE_TIMESTAMP_DIAG_DATA;
+
 /* GET_PARAM's values for the UMD, by Panfrost parameter number. */
+#define MW_GPU_TIMESTAMP_PARAM  41
+#define MW_GPU_TIMESTAMP_FREQUENCY_PARAM 42
 #define MW_GPU_PARAMS           45
 typedef struct _MW_ESCAPE_GPU_INFO_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_GPU_INFO */
@@ -166,6 +271,9 @@ typedef struct _MW_UMD_COUNT {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
+#define MW_UMD_FLAG_SLOT_OVERLAP 0x10   /* JobSlotOverlap (default 1): the KMD takes
+                                         * MW_CMD_FLAG_OVERLAP and may start such a chain
+                                         * beside an earlier submission's chain */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {
@@ -204,7 +312,8 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * 3 2 in every process (default 0); with it nonzero,
                                          * the decoder's switches above it (MW_UMD_VIDEO_*) */
     mw_u32 DecodeNode;                  /* node ordinal of the VIDEO_DECODE engine, MW_UMD_NO_NODE none */
-    mw_u32 VirtualMode;                 /* 1: WDDM 2.x with GPU virtual addressing (D3DWDDM2_0 DDI) */
+    mw_u32 VirtualMode;                 /* 0, or MW_VIRTUAL_*: WDDM 2.x with GPU virtual addressing
+                                         * (D3DWDDM2_0 DDI) */
     mw_u32 KmdBuild;                    /* the CI run that built the KMD (MW_BUILD) */
     mw_u32 Msaa;                        /* UmdMsaa: 0 none; 1 every format Panfrost renders
                                          * at 4x is a multisample render target at 1x and 4x,
@@ -221,7 +330,11 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 DirectFlip;                  /* DirectFlip: 1 the KMD reports DirectFlip and scans
+                                         * out MW_ALLOC_SCANOUT surfaces, and dwm.exe gets the
+                                         * D3D11.1 DDI to check them (default 0); 0 from a KMD
+                                         * that had a reserved word here */
+    mw_u32 Reserved[3];
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0
@@ -424,7 +537,7 @@ typedef struct _MW_ESCAPE_MEMORY_DATA {
  * Histograms: bucket b counts durations of 2^b to 2^(b+1) - 1 us (bucket 0
  * also counts 0 us, the last one everything longer). */
 #define MW_ESCAPE_PERF          0x20
-#define MW_PERF_VERSION         1
+#define MW_PERF_VERSION         2
 #define MW_PERF_BUCKETS         20
 #define MW_PERF_RING            128
 
@@ -453,6 +566,7 @@ typedef struct _MW_PERF_TIME {
 #define MW_PERF_JOB_STOPPED     0x200   /* soft-stopped, to be resumed */
 #define MW_PERF_JOB_BY_POLL     0x400   /* collected by the poll timer, not the interrupt */
 #define MW_PERF_JOB_SECOND      0x800   /* not the first chain of its submission */
+#define MW_PERF_JOB_OVERLAP     0x1000  /* started while another submission's chain ran on the other slot */
 typedef struct _MW_PERF_JOB {
     mw_u32 Fence;                       /* the submission's fence */
     mw_u32 SlotFlags;                   /* slot (0 fragment, 1 vertex/tiler/compute) << 16 | MW_PERF_JOB_* | JS_STATUS */
@@ -509,4 +623,17 @@ typedef struct _MW_ESCAPE_PERF_DATA {
      * since the start; the newest is Ring[(RingNext - 1) % MW_PERF_RING]. */
     mw_u32 RingNext, Reserved1;
     MW_PERF_JOB Ring[MW_PERF_RING];
+    /* MW_PERF_VERSION 2 (7.11.47.2774). The KMD fills these only when the
+     * caller's buffer reaches them; a version 1 caller's smaller buffer is
+     * still answered. With JobSlotOverlap two chains can be on the GPU at
+     * once, and SlotTicks[0] + SlotTicks[1] then counts that time twice:
+     * BusyTicks is the time at least one chain ran, OverlapTicks the time
+     * both slots did. Both are credited at every chain start and end. */
+    mw_u64 BusyTicks, OverlapTicks;
+    mw_u32 OverlapMode;                 /* the setting JobSlotOverlap (0 off, 1 marked chains, 2 also other devices) */
+    mw_u32 OverlapStarts;               /* chains started beside another submission's chain */
+    mw_u32 OverlapUnmarked;             /* submissions whose chain could have, but carries no
+                                         * MW_CMD_FLAG_OVERLAP (and, setting 2, came from the
+                                         * same device as the head); counted once each */
+    mw_u32 OverlapAborts;               /* chains stopped because the chain beside them failed */
 } MW_ESCAPE_PERF_DATA;
