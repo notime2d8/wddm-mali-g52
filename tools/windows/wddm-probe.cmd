@@ -3,15 +3,16 @@ rem wddm-probe: the WDDM version the driver reports (docs/WDDM2.md).
 rem
 rem WDDM 2.0 is the DEFAULT since 2026-11-24 (WDDM2.md 16.13): with no
 rem WddmProbe value the driver reports 2.0, arms itself, and falls back to
-rem 1.3 by itself if a 2.0 boot never reaches a confirmed desktop. That
-rem fallback sticks until another driver package is installed or
-rem "wddm-probe default" is run.
+rem 1.3 by itself if 2.0 boots never reach a confirmed desktop. After 3
+rem boots at 1.3 it retries 2.0 once (then after 6, then 12; no more after
+rem 3 failed retries); another driver package or "wddm-probe default"
+rem ends the fallback at once.
 rem
 rem   wddm-probe off          force WDDM 1.3 from the next boot (WddmProbe
 rem                           0x1300, the same as "set 1300"); removes the
 rem                           boot-time capture
 rem   wddm-probe default      back to the default (2.0): deletes WddmProbe
-rem                           and a sticky fallback (WddmProbeFellBack*)
+rem                           and a fallback (WddmProbeFellBack*)
 rem   wddm-probe set 1300     force WDDM 1.3, exactly as before 2.0 was the default
 rem   wddm-probe set 2000     report WDDM 2.0 from the next boot as a probe
 rem                           (2100 = 2.1, ... 2900, 3000, 3100 = 3.1), with
@@ -20,6 +21,11 @@ rem                           DxgKrnl ETW capture to C:\mali\probe\boot.etl.
 rem   wddm-probe set 2000 gpummu  the same in Wddm2Shape 1: GpuMmu caps and DDIs
 rem                           (default, "phys": Wddm2Shape 0, physical mode with
 rem                           a copy node as the paging node). See wddm2x.c.
+rem   wddm-probe set 2000 gpummu virtonly  shape 1, and the physical-mode user
+rem                           drivers' contexts refused at creation (Wddm2VirtualOnly 1)
+rem   wddm-probe set 2000 gpummu stuckflush  TEST: shape 1, and a paging flush of
+rem                           a running chain's address space counts as timed
+rem                           out (Wddm2TestStuckFlush 1; m5test virt reset, I1)
 rem   wddm-probe set 2000 uart  (with or without phys/gpummu) the driver's
 rem                           watchdog also prints one line a second on the
 rem                           debug UART (1500000 8n1)
@@ -88,13 +94,13 @@ if /i "%~1"=="check" goto check
 if /i "%~1"=="watch" goto watch
 if /i "%~1"=="off" goto off
 if /i "%~1"=="default" goto default
-echo usage: wddm-probe set ^<1300^|2000^|2100^|...^|3100^> [phys^|gpummu] [uart] [nobudget] [nonlocalbudget] [nopowerddi] [norotoffset] [gethandledata] ^| keep ^<v^> [...] ^| watch ^| check ^| off ^| default
+echo usage: wddm-probe set ^<1300^|2000^|2100^|...^|3100^> [phys^|gpummu] [uart] [nobudget] [nonlocalbudget] [nopowerddi] [norotoffset] [gethandledata] [virtonly] [stuckflush] ^| keep ^<v^> [...] ^| watch ^| check ^| off ^| default
 exit /b 1
 
 :set
 if "%~2"=="" (echo which version? e.g. wddm-probe set 2000 & exit /b 1)
 reg add %PARAMS% /v WddmProbe /t REG_DWORD /d 0x%~2 /f >nul || exit /b 1
-for %%v in (WddmProbeArmed WddmProbeConfirmed WddmProbeFellBack WddmProbeFellBackBoot WddmProbeFellBackBuild WddmProbeFellBackReason WddmProbeStage WddmProbeHardMisses WddmProbeSoftMisses WddmProbeLastMiss WddmProbeArmFailed WddmProbeUnknown WddmProbeKeep ProbeUart ProbeWatchdog Wddm2Shape Wddm2Budget Wddm2LocalBudget Wddm2PowerDdis Wddm2RotOffset Wddm2AcquireHandle) do reg delete %PARAMS% /v %%v /f >nul 2>&1
+for %%v in (WddmProbeArmed WddmProbeConfirmed WddmProbeFellBack WddmProbeFellBackBoot WddmProbeFellBackBuild WddmProbeFellBackReason WddmProbeStage WddmProbeHardMisses WddmProbeSoftMisses WddmProbeLastMiss WddmProbeBackBoots WddmProbeRetries WddmProbeArmFailed WddmProbeUnknown WddmProbeKeep ProbeUart ProbeWatchdog Wddm2Shape Wddm2Budget Wddm2LocalBudget Wddm2PowerDdis Wddm2RotOffset Wddm2AcquireHandle Wddm2VirtualOnly Wddm2TestStuckFlush) do reg delete %PARAMS% /v %%v /f >nul 2>&1
 if /i "%~1"=="keep" reg add %PARAMS% /v WddmProbeKeep /t REG_DWORD /d 1 /f >nul
 set SHAPE=0
 for %%a in (%3 %4 %5 %6 %7 %8) do (
@@ -105,6 +111,8 @@ for %%a in (%3 %4 %5 %6 %7 %8) do (
   if /i "%%a"=="nopowerddi" reg add %PARAMS% /v Wddm2PowerDdis /t REG_DWORD /d 0 /f >nul
   if /i "%%a"=="norotoffset" reg add %PARAMS% /v Wddm2RotOffset /t REG_DWORD /d 0 /f >nul
   if /i "%%a"=="gethandledata" reg add %PARAMS% /v Wddm2AcquireHandle /t REG_DWORD /d 0 /f >nul
+  if /i "%%a"=="virtonly" reg add %PARAMS% /v Wddm2VirtualOnly /t REG_DWORD /d 1 /f >nul
+  if /i "%%a"=="stuckflush" reg add %PARAMS% /v Wddm2TestStuckFlush /t REG_DWORD /d 1 /f >nul
 )
 reg add %PARAMS% /v Wddm2Shape /t REG_DWORD /d %SHAPE% /f >nul
 rem The previous run's trace values, so that this run's are its own. The
@@ -160,12 +168,14 @@ reg delete %PARAMS% /v Wddm2LocalBudget /f >nul 2>&1
 reg delete %PARAMS% /v Wddm2PowerDdis /f >nul 2>&1
 reg delete %PARAMS% /v Wddm2RotOffset /f >nul 2>&1
 reg delete %PARAMS% /v Wddm2AcquireHandle /f >nul 2>&1
+reg delete %PARAMS% /v Wddm2VirtualOnly /f >nul 2>&1
+reg delete %PARAMS% /v Wddm2TestStuckFlush /f >nul 2>&1
 reg delete %AUTO% /f >nul 2>&1
 echo WDDM 1.3 from the next boot (WddmProbe 0x1300). REBOOT to apply. "wddm-probe default" goes back to 2.0.
 exit /b 0
 
 :default
-for %%v in (WddmProbe WddmProbeArmed WddmProbeConfirmed WddmProbeFellBack WddmProbeFellBackBoot WddmProbeFellBackBuild WddmProbeFellBackReason WddmProbeStage WddmProbeHardMisses WddmProbeSoftMisses WddmProbeLastMiss WddmProbeArmFailed WddmProbeUnknown WddmProbeKeep ProbeUart ProbeWatchdog Wddm2Shape Wddm2Budget Wddm2LocalBudget Wddm2PowerDdis Wddm2RotOffset Wddm2AcquireHandle) do reg delete %PARAMS% /v %%v /f >nul 2>&1
+for %%v in (WddmProbe WddmProbeArmed WddmProbeConfirmed WddmProbeFellBack WddmProbeFellBackBoot WddmProbeFellBackBuild WddmProbeFellBackReason WddmProbeStage WddmProbeHardMisses WddmProbeSoftMisses WddmProbeLastMiss WddmProbeBackBoots WddmProbeRetries WddmProbeArmFailed WddmProbeUnknown WddmProbeKeep ProbeUart ProbeWatchdog Wddm2Shape Wddm2Budget Wddm2LocalBudget Wddm2PowerDdis Wddm2RotOffset Wddm2AcquireHandle Wddm2VirtualOnly Wddm2TestStuckFlush) do reg delete %PARAMS% /v %%v /f >nul 2>&1
 reg delete %AUTO% /f >nul 2>&1
 echo The default from the next boot: WDDM 2.0, with the fallback to 1.3. REBOOT to apply.
 exit /b 0
@@ -203,6 +213,7 @@ reg query %DEVKEY% /s > "%DIR%\devkey-%STAMP%.txt" 2>&1
 echo == 2b. the probe's breadcrumbs, every Probe* key (survive the fallback boot) >> "%OUT%"
 echo   Wd_Stuck / Wd_WorstStuck = a DDI still in progress after 2 s >> "%OUT%"
 echo   Wd_Last = the last DDI entered; Cnt_^<ddi^> = calls; PgRefused_^<op^> = paging ops refused >> "%OUT%"
+echo   shape 1: Wd_CopyHolds = copy-node holds, Wd_PagingHeld = paging packets not carried out, Wd_PhysicalRefused = contexts refused >> "%OUT%"
 for /f "delims=" %%k in ('reg query %DEVKEY% 2^>nul ^| findstr /i /r "\\Probe[0-9a-f]*$"') do reg query "%%k" >> "%OUT%" 2>&1
 
 echo == 2b2. the boot journal, every boot kept (Services\maliwddm\Probe) >> "%OUT%"

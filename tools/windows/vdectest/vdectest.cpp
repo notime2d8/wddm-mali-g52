@@ -24,6 +24,8 @@
  *                      it, BIND_DECODER | BIND_SHADER_RESOURCE), with R8_UNORM and
  *                      R8G8_UNORM views of each slice made before the first decode;
  *                      every frame is also read through them (with --fake)
+ *                      (HEVC, VP9, AV1: every frame read through views made for it;
+ *                      HEVC Main 10: P010 textures, R16_UNORM and R16G16_UNORM views)
  *   --srv-late         the same, the views made at the first frame out, after decodes
  *   --chromium-tex     H.264: the decoder texture as Chromium 158 makes it here (an array,
  *                      BIND_DECODER | BIND_SHADER_RESOURCE, MiscFlags SHARED; MiscFlags 0
@@ -50,8 +52,9 @@
  * DecoderEndFrame, as FFmpeg's d3d11va does, and each frame copied to a
  * staging NV12 texture and mapped, as FFmpeg's d3d11va-copy does.
  *
- * The stream: H.264 or HEVC Annex B (told apart by the first NAL unit), or
- * IVF with VP9 (profile 0) or AV1 (Main, 8 bit). HEVC, VP9 and AV1 are in
+ * The stream: H.264 or HEVC Annex B (told apart by the first NAL unit; HEVC
+ * Main 10 for a 10-bit stream, P010 out), or IVF with VP9 (profile 0) or
+ * AV1 (Main, 8 bit). HEVC, VP9 and AV1 are in
  * codecs.cpp; --ref there is the I420 output as vdpu383test writes it
  * (VP9, AV1: each frame at its own size), and "output md5" is the kits'
  * FFmpeg reference MD5.
@@ -850,6 +853,7 @@ main(int argc, char **argv)
       co.max_pictures = max_pictures;
       co.ref = ref;
       co.out = outp;
+      co.srv = t.srv_mode != 0;
       if (t.out)
          fclose(t.out);
       free(t.ref);

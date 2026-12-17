@@ -31,6 +31,12 @@
  * m5test renderprobe submits renders with no GPU work in eight variants and
  * prints where D3DKMTRender fails (docs/WDDM2.md 16.9).
  *
+ * m5test virt runs a job through WDDM 2.0 GpuMmu. Use "virt pair" in two
+ * processes to overlap the same VA in independent roots. "virt reset"
+ * (with Wddm2TestStuckFlush 1) runs a looping chain and makes VidMm flush
+ * its address space, for I1's ADAPTER_RESET_REQUIRED. "virt fault"
+ * checks reporting for a test-only no-access reservation.
+ *
  * Build: cl /W4 /I include tools\windows\m5test.c
  */
 #include <windows.h>
@@ -88,6 +94,7 @@ static int resolve_all(void)
 }
 
 #define JOB_BYTES       4096
+#define RESET_BYTES     (256u << 20)    /* virt reset: 4194303 jobs of 64 bytes and their target (64 MB ended before the flush once) */
 #define TARGET_OFFSET   1024
 #define MAGIC           0xC0FFEE52u
 
@@ -542,10 +549,25 @@ static int prof(D3DKMT_HANDLE adapter, unsigned seconds)
     }
     {
         static const char *const slot[2] = { "fragment", "vertex/tiler/compute" };
-        unsigned long long busy = 0;
+        unsigned long long busy = 0, sum = 0;
         for (int i = 0; i < 2; i++)
-            busy += b.SlotTicks[i] - a.SlotTicks[i];
-        printf("  GPU busy %.1f%% of the interval (one chain at a time):\n", 100.0 * us_of(busy, hz) / 1e6 / secs);
+            sum += b.SlotTicks[i] - a.SlotTicks[i];
+        if (b.Version >= 2) {
+            /* 7.11.47.2774 and later: the time at least one chain ran,
+             * counted once when both slots did (JobSlotOverlap). */
+            unsigned long long both = b.OverlapTicks - a.OverlapTicks;
+            busy = b.BusyTicks - a.BusyTicks;
+            printf("  GPU busy %.1f%% of the interval (a chain on either slot), both slots at once %.1f%%"
+                   " (slot times add up to %.1f%%):\n", 100.0 * us_of(busy, hz) / 1e6 / secs,
+                   100.0 * us_of(both, hz) / 1e6 / secs, 100.0 * us_of(sum, hz) / 1e6 / secs);
+            printf("    JobSlotOverlap %u: %u chains started beside another submission's (%.1f/s),"
+                   " %u submissions could have but were not marked, %u chains stopped with a failed neighbour\n",
+                   b.OverlapMode, b.OverlapStarts - a.OverlapStarts, (b.OverlapStarts - a.OverlapStarts) / secs,
+                   b.OverlapUnmarked - a.OverlapUnmarked, b.OverlapAborts - a.OverlapAborts);
+        } else {
+            busy = sum;
+            printf("  GPU busy %.1f%% of the interval (one chain at a time):\n", 100.0 * us_of(busy, hz) / 1e6 / secs);
+        }
         for (int i = 0; i < 2; i++) {
             unsigned long long n = b.SlotJobs[i] - a.SlotJobs[i], t = b.SlotTicks[i] - a.SlotTicks[i];
             printf("    %-21s %8llu chains (%.1f/s), %.0f us each, busy %.1f%%, longest since start %.0f us\n",
@@ -603,17 +625,18 @@ static int ring(D3DKMT_HANDLE adapter, int csv)
     }
     base = d.Ring[first % MW_PERF_RING].SubmitTick;
     printf(csv ? "fence,slot,flags,status,submit_us,start_us,end_us,queued_us,run_us\n"
-               : "  fence slot flags status   submit_us    start_us      end_us  queued_us     run_us\n");
+               : "  fence slot  flags status   submit_us    start_us      end_us  queued_us     run_us\n");
     for (unsigned i = first; i != d.RingNext; i++) {
         const MW_PERF_JOB *r = &d.Ring[i % MW_PERF_RING];
         double s = us_of(r->SubmitTick - base, hz), b = us_of(r->StartTick - base, hz), e = us_of(r->EndTick - base, hz);
         printf(csv ? "%u,%u,0x%x,0x%x,%.1f,%.1f,%.1f,%.1f,%.1f\n"
-                   : "%7u %4u 0x%03x   0x%02x %11.1f %11.1f %11.1f %10.1f %10.1f\n",
-               r->Fence, r->SlotFlags >> 16, r->SlotFlags & 0xF00, r->SlotFlags & 0xFF, s, b, e, b - s, e - b);
+                   : "%7u %4u 0x%04x   0x%02x %11.1f %11.1f %11.1f %10.1f %10.1f\n",
+               r->Fence, r->SlotFlags >> 16, r->SlotFlags & 0xFF00, r->SlotFlags & 0xFF, s, b, e, b - s, e - b);
     }
     if (!csv)
         printf("  flags: 0x100 failed, 0x200 soft-stopped, 0x400 collected by the poll timer,"
-               " 0x800 not its submission's first chain\n");
+               " 0x800 not its submission's first chain, 0x1000 started beside another submission's chain"
+               " (JobSlotOverlap)\n");
     return 0;
 }
 
@@ -658,9 +681,11 @@ static int wddm(void)
     printf("unconfirmed boots in a row: %lu failed (no frame / TDR storm), %lu cut; the last: %s\n",
            param(L"WddmProbeHardMisses", 0), param(L"WddmProbeSoftMisses", 0), miss[last < 4 ? last : 0]);
     if (fb != 0)
-        printf("FELL BACK from 0x%lx with build %lu at boot %lu: %s. Sticky for this build; "
+        printf("FELL BACK from 0x%lx with build %lu at boot %lu: %s. Held for this build: %lu boots at 1.3 "
+               "since, %lu failed retries (2.0 again after 3, 6, 12 boots; none after 3 failed); "
                "wddm-probe default resets it.\n", fb, param(L"WddmProbeFellBackBuild", 0),
-               param(L"WddmProbeFellBackBoot", 0), reason[r < 6 ? r : 0]);
+               param(L"WddmProbeFellBackBoot", 0), reason[r < 6 ? r : 0], param(L"WddmProbeBackBoots", 0),
+               param(L"WddmProbeRetries", 0));
     else
         printf("no fallback recorded\n");
     return 0;
@@ -923,6 +948,352 @@ static int render_probe(D3DKMT_HANDLE adapter)
     return bad ? 2 : 0;
 }
 
+static NTSTATUS wait_paging(const D3DKMT_CREATEPAGINGQUEUE *queue, NTSTATUS status, UINT64 fence)
+{
+    const volatile UINT64 *value = queue->FenceValueCPUVirtualAddress;
+    ULONGLONG until = GetTickCount64() + 5000;
+
+    if (status != (NTSTATUS)0x103)
+        return status;
+    while (value != NULL && *value < fence && GetTickCount64() < until)
+        Sleep(1);
+    return value != NULL && *value >= fence ? 0 : (NTSTATUS)0xC00000B5;
+}
+
+static int virt(D3DKMT_HANDLE adapter, int fault, int pair)
+{
+    const UINT64 testVa = 0x08000000ULL;
+    KMT_FN createCtx = resolve("CreateContextVirtual"), mapVa = resolve("MapGpuVirtualAddress"),
+           reserveVa = fault ? resolve("ReserveGpuVirtualAddress") : NULL,
+           freeVa = resolve("FreeGpuVirtualAddress"), lock2 = resolve("Lock2"), unlock2 = resolve("Unlock2"),
+           submit = resolve("SubmitCommand"), createSync = resolve("CreateSynchronizationObject2"),
+           signal = resolve("SignalSynchronizationObjectFromGpu2"), wait = resolve("WaitForSynchronizationObjectFromCpu"),
+           destroySync = resolve("DestroySynchronizationObject"), state = fault ? resolve("GetDeviceState") : NULL;
+    D3DKMT_CREATEDEVICE dev = {0};
+    D3DKMT_CREATECONTEXTVIRTUAL ctx = {0};
+    MW_VCONTEXT_CREATE create = {MW_VCONTEXT_MAGIC, MW_ABI_VERSION};
+    D3DKMT_CREATEPAGINGQUEUE queue = {0};
+    D3DDDI_ALLOCATIONINFO ai = {0};
+    D3DKMT_CREATEALLOCATION ca = {0};
+    MW_ALLOCATION_INFO priv = {0};
+    D3DDDI_MAPGPUVIRTUALADDRESS map = {0};
+    D3DDDI_RESERVEGPUVIRTUALADDRESS hole = {0};
+    UINT64 faultVa = 0;                 /* where the fault job writes */
+    D3DDDI_MAKERESIDENT resident = {0};
+    D3DKMT_CREATESYNCHRONIZATIONOBJECT2 sync = {0};
+    D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signalArgs = {0};
+    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU waitArgs = {0};
+    D3DKMT_LOCK2 lock = {0};
+    D3DKMT_UNLOCK2 unlock = {0};
+    D3DKMT_SUBMITCOMMAND cmd = {0};
+    MW_VSUBMIT work = {MW_VSUBMIT_MAGIC, 1, {{MW_CMD_JOB, 1, 0}}};
+    const UINT64 fence = 1;
+    UINT32 expected = MAGIC ^ GetCurrentProcessId();
+    volatile UINT32 *cpu;
+    HANDLE event = NULL;
+    NTSTATUS st = 0;
+    const char *step = "virtual thunks";
+    int result = 2;
+    /* "reset": a chain of distinct jobs long enough to still be running
+     * when the flush comes (a job that links to itself is refused: job
+     * status 0x58). */
+    const UINT bytes = fault == 2 ? RESET_BYTES : JOB_BYTES;
+
+    if (!createCtx || !mapVa || !freeVa || !lock2 || !unlock2 || !submit || !createSync ||
+        !signal || !wait || !destroySync || !pCreatePagingQueue || !pDestroyPagingQueue ||
+        !pMakeResident || (fault && (!reserveVa || !state)))
+        return fail(step, (NTSTATUS)0xC00000BB);
+
+#define VIRT_CALL(name, fn, args) do { step = (name); st = (fn)(&(args)); if (st < 0) goto done; } while (0)
+    dev.hAdapter = adapter;
+    VIRT_CALL("CreateDevice", pCreateDevice, dev);
+    ctx.hDevice = dev.hDevice;
+    ctx.EngineAffinity = 1;
+    ctx.ClientHint = D3DKMT_CLIENTHINT_DX10;
+    ctx.pPrivateDriverData = &create;
+    ctx.PrivateDriverDataSize = sizeof(create);
+    VIRT_CALL("CreateContextVirtual", createCtx, ctx);
+
+    queue.hDevice = dev.hDevice;
+    queue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+    VIRT_CALL("CreatePagingQueue", pCreatePagingQueue, queue);
+    priv.Version = MW_ABI_VERSION;
+    priv.Size = bytes;
+    ai.pPrivateDriverData = &priv;
+    ai.PrivateDriverDataSize = sizeof(priv);
+    ca.hDevice = dev.hDevice;
+    ca.NumAllocations = 1;
+    ca.pAllocationInfo = &ai;
+    VIRT_CALL("CreateAllocation", pCreateAllocation, ca);
+
+    map.hPagingQueue = queue.hPagingQueue;
+    map.hAllocation = ai.hAllocation;
+    map.BaseAddress = testVa;
+    map.SizeInPages = bytes / 4096;
+    map.Protection.Write = 1;
+    map.Protection.Execute = 1;
+    VIRT_CALL("MapGpuVirtualAddress", mapVa, map);
+    step = "map paging fence";
+    if ((st = wait_paging(&queue, st, map.PagingFenceValue)) != 0)
+        goto done;
+
+    resident.hPagingQueue = queue.hPagingQueue;
+    resident.NumAllocations = 1;
+    resident.AllocationList = &ai.hAllocation;
+    VIRT_CALL("MakeResident", pMakeResident, resident);
+    step = "residency paging fence";
+    if ((st = wait_paging(&queue, st, resident.PagingFenceValue)) != 0)
+        goto done;
+
+    if (fault == 1) {
+        hole.hPagingQueue = queue.hPagingQueue;
+        hole.BaseAddress = testVa + JOB_BYTES;
+        hole.Size = JOB_BYTES;
+        hole.ReservationType = D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
+        st = reserveVa(&hole);
+        if (st < 0) {
+            /* 22631 refuses the no-access reservation (0xc000000d): an
+             * address nothing was ever mapped at has no translation
+             * either. 16 MB above the job, in another page table. */
+            printf("virt: no-access reservation refused (0x%08lx); using the unmapped VA 0x%llx\n",
+                   (unsigned long)st, (unsigned long long)(testVa + 0x1000000));
+            hole.VirtualAddress = 0;
+            faultVa = testVa + 0x1000000;
+        } else {
+            step = "no-access reserve paging fence";
+            if ((st = wait_paging(&queue, st, hole.PagingFenceValue)) != 0)
+                goto done;
+            faultVa = hole.VirtualAddress;
+        }
+    }
+    lock.hDevice = unlock.hDevice = dev.hDevice;
+    lock.hAllocation = unlock.hAllocation = ai.hAllocation;
+    VIRT_CALL("Lock2", lock2, lock);
+    cpu = lock.pData;
+    if (fault == 2) {
+        const UINT jobs = bytes / 64 - 1;
+        const UINT64 target = map.VirtualAddress + (UINT64)jobs * 64;
+
+        for (UINT i = 0; i < jobs; i++) {
+            volatile UINT32 *j = cpu + (size_t)i * 16;
+            const UINT64 next = i + 1 < jobs ? map.VirtualAddress + (UINT64)(i + 1) * 64 : 0;
+
+            write_job(j, target, i);
+            j[6] = (UINT32)next;
+            j[7] = (UINT32)(next >> 32);
+        }
+        memset((void *)(cpu + (size_t)jobs * 16), 0, 64);
+    } else {
+        memset((void *)cpu, 0, JOB_BYTES);
+        write_job(cpu, fault == 1 ? faultVa : map.VirtualAddress + TARGET_OFFSET, expected);
+    }
+    VIRT_CALL("Unlock2", unlock2, unlock);
+
+    sync.hDevice = dev.hDevice;
+    sync.Info.Type = D3DDDI_MONITORED_FENCE;
+    sync.Info.MonitoredFence.EngineAffinity = 1;
+    VIRT_CALL("CreateSynchronizationObject2", createSync, sync);
+    work.Commands[0].Jc = map.VirtualAddress;
+    cmd.Commands = map.VirtualAddress;
+    cmd.CommandLength = JOB_BYTES;      /* the DMA address only; maliwddm never reads it */
+    cmd.BroadcastContextCount = 1;
+    cmd.BroadcastContext[0] = ctx.hContext;
+    cmd.pPrivateDriverData = &work;
+    cmd.PrivateDriverDataSize = FIELD_OFFSET(MW_VSUBMIT, Commands) + sizeof(MW_COMMAND);
+    if (pair) {
+        printf("virt: PID %lu holding VA 0x%llx for the second process\n",
+               (unsigned long)GetCurrentProcessId(), (unsigned long long)map.VirtualAddress);
+        Sleep(3000);
+    }
+    VIRT_CALL("SubmitCommand", submit, cmd);
+
+    if (fault == 2) {
+        /* I1 on the device (Wddm2TestStuckFlush 1): while the chain runs,
+         * a second mapping of the buffer is made and freed, so VidMm sends
+         * page-table updates and a TLB flush for this process. maliwddm
+         * treats that flush as timed out, stops the chain and faults it
+         * with ADAPTER_RESET_REQUIRED. What Windows does next is the
+         * question; without the switch the looping chain ends in a TDR. */
+        D3DDDI_MAPGPUVIRTUALADDRESS map2 = map;
+        D3DKMT_FREEGPUVIRTUALADDRESS free2 = {0};
+        D3DKMT_GETDEVICESTATE pf = {0}, ex = {0};
+        ULONGLONG t0 = GetTickCount64(), until = t0 + 20000;
+        UINT64 lastVa = ~0ull;
+        UINT lastFlags = ~0u, lastEx = ~0u;
+        NTSTATUS lastPf = 1, lastExSt = 1, pst;
+        int seen = 0;
+
+        Sleep(20);
+        map2.BaseAddress = testVa + 2ull * RESET_BYTES;
+        map2.VirtualAddress = 0;
+        st = mapVa(&map2);
+        printf("reset: +%llu ms second mapping 0x%08lx at 0x%llx\n", GetTickCount64() - t0, (unsigned long)st,
+               (unsigned long long)map2.VirtualAddress);
+        pst = wait_paging(&queue, st, map2.PagingFenceValue);
+        printf("reset: +%llu ms its paging fence 0x%08lx\n", GetTickCount64() - t0, (unsigned long)pst);
+        if (map2.VirtualAddress) {
+            free2.hAdapter = adapter;
+            free2.BaseAddress = map2.VirtualAddress;
+            free2.Size = bytes;
+            st = freeVa(&free2);
+            printf("reset: +%llu ms second mapping freed 0x%08lx\n", GetTickCount64() - t0, (unsigned long)st);
+        }
+        pf.hDevice = ex.hDevice = dev.hDevice;
+        pf.StateType = D3DKMT_DEVICESTATE_PAGE_FAULT;
+        ex.StateType = D3DKMT_DEVICESTATE_EXECUTION;
+        do {
+            NTSTATUS a = state(&pf), b = state(&ex);
+            if (a != lastPf || pf.PageFaultState.FaultedVirtualAddress != lastVa ||
+                (UINT)pf.PageFaultState.PageFaultFlags != lastFlags) {
+                lastPf = a;
+                lastVa = pf.PageFaultState.FaultedVirtualAddress;
+                lastFlags = pf.PageFaultState.PageFaultFlags;
+                printf("reset: +%llu ms page-fault state 0x%08lx: VA 0x%llx flags 0x%x%s\n", GetTickCount64() - t0,
+                       (unsigned long)a, (unsigned long long)lastVa, lastFlags,
+                       a == 0 && (lastFlags & DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED) ? " (ADAPTER_RESET_REQUIRED)" : "");
+                if (a == 0 && (lastFlags & DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED))
+                    seen = 1;
+            }
+            if (b != lastExSt || (UINT)ex.ExecutionState != lastEx) {
+                lastExSt = b;
+                lastEx = ex.ExecutionState;
+                printf("reset: +%llu ms execution state 0x%08lx: %u (1 active, 2 reset, 3 hung, 4 stopped,"
+                       " 5 error OOM, 6 error DMA fault, 7 error DMA page fault)\n",
+                       GetTickCount64() - t0, (unsigned long)b, lastEx);
+            }
+            Sleep(20);
+        } while (GetTickCount64() < until);
+        /* 22631 resets the adapter (event 4101) within about a second: this
+         * device then reads as reset (execution state 2) and its
+         * page-fault query fails with STATUS_DEVICE_REMOVED, so the flag
+         * itself is not seen here. */
+        if (seen)
+            puts("PASS: the context was given a fault with ADAPTER_RESET_REQUIRED");
+        else if (lastEx == D3DKMT_DEVICEEXECUTION_RESET || lastPf == (NTSTATUS)0xC00002B6)
+            puts("PASS: the adapter was reset (this device: reset or removed)");
+        else
+            puts("FAIL: no reset and no fault with ADAPTER_RESET_REQUIRED (is Wddm2TestStuckFlush 1?"
+                 " did the chain end before the flush?)");
+        result = seen || lastEx == D3DKMT_DEVICEEXECUTION_RESET || lastPf == (NTSTATUS)0xC00002B6 ? 0 : 2;
+        st = 0;
+        goto done;
+    }
+
+    if (fault == 1) {
+        ULONGLONG until = GetTickCount64() + 5000;
+        D3DKMT_GETDEVICESTATE query = {0};
+
+        query.hDevice = dev.hDevice;
+        query.StateType = D3DKMT_DEVICESTATE_PAGE_FAULT;
+        UINT64 seenVa = 0;
+        UINT seenFlags = 0;
+        do {
+            st = state(&query);
+            if (st == 0 && (query.PageFaultState.FaultedVirtualAddress || query.PageFaultState.PageFaultFlags)) {
+                seenVa = query.PageFaultState.FaultedVirtualAddress;
+                seenFlags = query.PageFaultState.PageFaultFlags;
+            }
+            if (st == 0 && query.PageFaultState.FaultedVirtualAddress == faultVa &&
+                (query.PageFaultState.PageFaultFlags & DXGK_PAGE_FAULT_WRITE) &&
+                !(query.PageFaultState.PageFaultFlags & (DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED |
+                                                         DXGK_PAGE_FAULT_ENGINE_RESET_REQUIRED))) {
+                printf("PASS: this device reported a write fault at VA 0x%llx (flags 0x%x)\n",
+                       (unsigned long long)faultVa, (unsigned)query.PageFaultState.PageFaultFlags);
+                result = 0;
+                goto done;
+            }
+            Sleep(10);
+        } while (GetTickCount64() < until);
+        printf("virt: last page-fault state: query 0x%08lx, VA 0x%llx, flags 0x%x\n", (unsigned long)st,
+               (unsigned long long)seenVa, seenFlags);
+        step = "expected context page fault";
+        st = (NTSTATUS)0xC00000B5;
+        goto done;
+    }
+
+    /* WDDM 2.0 scheduler packet for engines that don't write the
+     * monitored fence from a command. */
+    signalArgs.ObjectCount = 1;
+    signalArgs.ObjectHandleArray = &sync.hSyncObject;
+    signalArgs.BroadcastContextCount = 1;
+    signalArgs.BroadcastContextArray = &ctx.hContext;
+    signalArgs.MonitoredFenceValueArray = &fence;
+    VIRT_CALL("SignalSynchronizationObjectFromGpu2", signal, signalArgs);
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (event == NULL) {
+        step = "CreateEvent";
+        st = (NTSTATUS)0xC0000001;
+        goto done;
+    }
+    waitArgs.hDevice = dev.hDevice;
+    waitArgs.ObjectCount = 1;
+    waitArgs.ObjectHandleArray = &sync.hSyncObject;
+    waitArgs.FenceValueArray = &fence;
+    waitArgs.hAsyncEvent = event;
+    VIRT_CALL("WaitForSynchronizationObjectFromCpu", wait, waitArgs);
+    if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
+        step = "monitored fence timeout";
+        st = (NTSTATUS)0xC00000B5;
+        goto done;
+    }
+    VIRT_CALL("Lock2 readback", lock2, lock);
+    cpu = lock.pData;
+    UINT32 got = cpu[TARGET_OFFSET / sizeof(*cpu)];
+    VIRT_CALL("Unlock2 readback", unlock2, unlock);
+    printf("virt: PID %lu VA 0x%llx wrote 0x%08x (expected 0x%08x)\n",
+           (unsigned long)GetCurrentProcessId(), (unsigned long long)map.VirtualAddress, got, expected);
+    if (got == expected) {
+        puts("PASS: virtual submission, monitored fence and Lock2 readback");
+        result = 0;
+    } else {
+        step = "Lock2 readback value";
+        st = (NTSTATUS)0xC000003E;
+    }
+
+done:
+    if (ctx.hContext) {
+        D3DKMT_DESTROYCONTEXT destroy = {ctx.hContext};
+        (void)pDestroyContext(&destroy);
+    }
+    if (sync.hSyncObject) {
+        D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {sync.hSyncObject};
+        (void)destroySync(&destroy);
+    }
+    if (event != NULL)
+        CloseHandle(event);
+    if (hole.VirtualAddress || map.VirtualAddress) {
+        D3DKMT_FREEGPUVIRTUALADDRESS freeArgs = {0};
+        freeArgs.hAdapter = adapter;
+        freeArgs.Size = JOB_BYTES;
+        if (hole.VirtualAddress) {
+            freeArgs.BaseAddress = hole.VirtualAddress;
+            (void)freeVa(&freeArgs);
+        }
+        if (map.VirtualAddress) {
+            freeArgs.Size = bytes;
+            freeArgs.BaseAddress = map.VirtualAddress;
+            (void)freeVa(&freeArgs);
+        }
+    }
+    if (ai.hAllocation) {
+        D3DKMT_DESTROYALLOCATION destroy = {0};
+        destroy.hDevice = dev.hDevice;
+        destroy.phAllocationList = &ai.hAllocation;
+        destroy.AllocationCount = 1;
+        (void)pDestroyAllocation(&destroy);
+    }
+    if (queue.hPagingQueue) {
+        D3DDDI_DESTROYPAGINGQUEUE destroy = {queue.hPagingQueue};
+        (void)pDestroyPagingQueue(&destroy);
+    }
+    if (dev.hDevice) {
+        D3DKMT_DESTROYDEVICE destroy = {dev.hDevice};
+        (void)pDestroyDevice(&destroy);
+    }
+    return result ? fail(step, st) : 0;
+#undef VIRT_CALL
+}
+
 int main(int argc, char **argv)
 {
     D3DKMT_HANDLE adapter;
@@ -947,6 +1318,18 @@ int main(int argc, char **argv)
     }
 
     g_adapter = adapter;
+    if (argc >= 2 && strcmp(argv[1], "virt") == 0) {
+        if (argc == 2)
+            return virt(adapter, 0, 0);
+        if (argc == 3 && strcmp(argv[2], "pair") == 0)
+            return virt(adapter, 0, 1);
+        if (argc == 3 && strcmp(argv[2], "fault") == 0)
+            return virt(adapter, 1, 0);
+        if (argc == 3 && strcmp(argv[2], "reset") == 0)
+            return virt(adapter, 2, 0);
+        puts("usage: m5test virt [pair|fault|reset]");
+        return 2;
+    }
     if (argc >= 2 && strcmp(argv[1], "scan") == 0) {
         /* scan 1: primaries are scanned out by the display controller;
          * scan 0: copied again; scan 2: and its IOMMU off; scan 5: on, now

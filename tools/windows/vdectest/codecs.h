@@ -19,6 +19,8 @@ struct CodecOptions {
    unsigned max_pictures;
    const char *ref;            /* I420 reference, frames as vdpu383test writes them */
    const char *out;            /* write the frames there */
+   int srv;                    /* --srv: the decoder texture a shader resource too, every frame
+                                * also read through plane views (R8/R8G8, P010: R16/R16G16) */
 };
 
 /* CODEC_*, from the stream (IVF fourcc, then the first NAL unit). */

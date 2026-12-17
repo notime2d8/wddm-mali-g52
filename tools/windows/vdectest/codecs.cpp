@@ -1,5 +1,5 @@
 /*
- * codecs.cpp - vdectest for HEVC Main, VP9 profile 0 and AV1 Main: the
+ * codecs.cpp - vdectest for HEVC Main and Main 10, VP9 profile 0 and AV1 Main: the
  * stream through ID3D11VideoDevice the way FFmpeg's d3d11va hands it over,
  * each shown frame copied to a staging texture and checked.
  *
@@ -19,7 +19,13 @@
  *
  * Output as vdpu383test writes it, so that "output md5" can be compared
  * with the kits' FFmpeg references: I420, each frame at its own size
- * (VP9, AV1) or cropped (HEVC).
+ * (VP9, AV1) or cropped (HEVC). HEVC Main 10 (a 10-bit stream): P010
+ * textures, written out as FFmpeg's yuv420p10le (each sample in two
+ * bytes, little-endian, the 10 bits at the bottom).
+ *
+ * The time from the first DecoderBeginFrame to the last frame read back
+ * is printed as "decode time" (pictures per second), for comparing paths
+ * (D3D10UMD_P010_CPU=1).
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -27,6 +33,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,7 +104,9 @@ struct CTest {
    ID3D11VideoDecoderOutputView *views[MAX_SLOTS];
    const GUID *guid;
    const char *name;
+   DXGI_FORMAT format;          /* NV12, or P010 for HEVC Main 10 */
    unsigned slots, tex_w, tex_h;
+   LARGE_INTEGER t_start;
    CodecOptions opt;
 
    unsigned slot_status[MAX_SLOTS];
@@ -111,6 +120,7 @@ struct CTest {
    Md5 total;
 
    unsigned pictures, decode_errors, frames_out, mismatches, first_mismatch;
+   unsigned srv_frames, srv_bad;
    int failed;
 };
 
@@ -124,8 +134,9 @@ setup_decoder(CTest *t, unsigned sample_w, unsigned sample_h)
    BOOL ok = FALSE;
    HRESULT hr;
 
-   if (FAILED(t->vdev->CheckVideoDecoderFormat(t->guid, DXGI_FORMAT_NV12, &ok)) || !ok) {
-      printf("%s: the adapter offers no decoder with NV12 output\n", t->name);
+   const char *fname = t->format == DXGI_FORMAT_P010 ? "P010" : "NV12";
+   if (FAILED(t->vdev->CheckVideoDecoderFormat(t->guid, t->format, &ok)) || !ok) {
+      printf("%s: the adapter offers no decoder with %s output\n", t->name, fname);
       return 3;
    }
    t->tex_w = (sample_w + 15) & ~15u;
@@ -133,7 +144,7 @@ setup_decoder(CTest *t, unsigned sample_w, unsigned sample_h)
    desc.Guid = *t->guid;
    desc.SampleWidth = sample_w;
    desc.SampleHeight = sample_h;
-   desc.OutputFormat = DXGI_FORMAT_NV12;
+   desc.OutputFormat = t->format;
    hr = t->vdev->GetVideoDecoderConfigCount(&desc, &nc);
    printf("%s decoder configs for %ux%u: %u (0x%08lx)\n", t->name, sample_w, sample_h, nc, (unsigned long)hr);
    for (UINT i = 0; i < nc; i++) {
@@ -153,12 +164,12 @@ setup_decoder(CTest *t, unsigned sample_w, unsigned sample_h)
    td.Height = t->tex_h;
    td.MipLevels = 1;
    td.ArraySize = t->slots;
-   td.Format = DXGI_FORMAT_NV12;
+   td.Format = t->format;
    td.SampleDesc.Count = 1;
    td.Usage = D3D11_USAGE_DEFAULT;
-   td.BindFlags = D3D11_BIND_DECODER;
+   td.BindFlags = D3D11_BIND_DECODER | (t->opt.srv ? D3D11_BIND_SHADER_RESOURCE : 0);
    hr = t->dev->CreateTexture2D(&td, NULL, &t->tex);
-   printf("NV12 decoder texture array %ux%u x %u: 0x%08lx\n", td.Width, td.Height, td.ArraySize,
+   printf("%s decoder texture array %ux%u x %u: 0x%08lx\n", fname, td.Width, td.Height, td.ArraySize,
           (unsigned long)hr);
    if (FAILED(hr))
       return 1;
@@ -168,7 +179,7 @@ setup_decoder(CTest *t, unsigned sample_w, unsigned sample_h)
    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
    hr = t->dev->CreateTexture2D(&td, NULL, &t->staging);
    if (FAILED(hr)) {
-      printf("NV12 staging texture: 0x%08lx\n", (unsigned long)hr);
+      printf("%s staging texture: 0x%08lx\n", fname, (unsigned long)hr);
       return 1;
    }
    for (UINT i = 0; i < t->slots; i++) {
@@ -184,6 +195,7 @@ setup_decoder(CTest *t, unsigned sample_w, unsigned sample_h)
    }
    hr = t->vdev->CreateVideoDecoder(&desc, &pick, &t->dec);
    printf("CreateVideoDecoder %s: 0x%08lx\n", t->name, (unsigned long)hr);
+   QueryPerformanceCounter(&t->t_start);
    return FAILED(hr) ? 1 : 0;
 }
 
@@ -207,6 +219,17 @@ fill_buffer(CTest *t, D3D11_VIDEO_DECODER_BUFFER_TYPE type, const void *data, UI
 }
 
 /* One frame: picture parameters, matrix (or none), slice control, bitstream. */
+/* Per-step time of submit() and output(), ms (printed after the run). */
+static double g_ms_begin, g_ms_fill, g_ms_submit, g_ms_end, g_ms_out;
+static double
+step_ms(void)
+{
+   LARGE_INTEGER c, f;
+   QueryPerformanceCounter(&c);
+   QueryPerformanceFrequency(&f);
+   return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
 static int
 submit(CTest *t, unsigned slot, unsigned index, const void *pp, UINT pp_size, const void *qm, UINT qm_size,
        const void *slices, UINT slices_size, const uint8_t *bits, UINT bits_len)
@@ -217,6 +240,7 @@ submit(CTest *t, unsigned slot, unsigned index, const void *pp, UINT pp_size, co
 
    if (slot >= t->slots)
       return -1;
+   double s0 = step_ms(), s1, s2, s3;
    for (int tries = 0;; tries++) {
       hr = t->vctx->DecoderBeginFrame(t->dec, t->views[slot], 0, NULL);
       if (hr != E_PENDING || tries > 1000)
@@ -227,6 +251,7 @@ submit(CTest *t, unsigned slot, unsigned index, const void *pp, UINT pp_size, co
       printf("pic %u: DecoderBeginFrame 0x%08lx\n", index, (unsigned long)hr);
       return -1;
    }
+   s1 = step_ms();
    hr = fill_buffer(t, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pp, pp_size, 0, &sz);
    bd[n].BufferType = D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
    bd[n++].DataSize = sz;
@@ -246,9 +271,16 @@ submit(CTest *t, unsigned slot, unsigned index, const void *pp, UINT pp_size, co
       bd[n].BufferType = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM;
       bd[n++].DataSize = sz;
    }
+   s2 = step_ms();
    if (SUCCEEDED(hr))
       hr = t->vctx->SubmitDecoderBuffers(t->dec, n, bd);
+   s3 = step_ms();
    HRESULT end = t->vctx->DecoderEndFrame(t->dec);
+   double s4 = step_ms();
+   g_ms_begin += s1 - s0;
+   g_ms_fill += s2 - s1;
+   g_ms_submit += s3 - s2;
+   g_ms_end += s4 - s3;
    t->pictures++;
    if (FAILED(hr) || FAILED(end)) {
       t->decode_errors++;
@@ -258,13 +290,134 @@ submit(CTest *t, unsigned slot, unsigned index, const void *pp, UINT pp_size, co
    return 0;
 }
 
+/*
+ * --srv with P010: the slice read through R16_UNORM and R16G16_UNORM views
+ * (as a player's shaders read it) into an R16G16B16A16_UNORM target, each
+ * sample compared with the frame read through the staging copy (yuv420p10le
+ * in frame16). 0 match, 2 mismatch, 1 setup failed.
+ */
+static int
+check_p010_planes(CTest *t, unsigned slot, unsigned x0, unsigned y0, unsigned w, unsigned h,
+                  const uint16_t *frame16)
+{
+   static const char vs_src[] =
+      "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+      "   float2 p = float2((id << 1) & 2, id & 2);\n"
+      "   return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+      "}\n";
+   static const char ps_src[] =
+      "Texture2DArray<float> ty : register(t0);\n"
+      "Texture2DArray<float2> tc : register(t1);\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+      "   int2 p = int2(pos.xy);\n"
+      "   float2 c = tc.Load(int4(p / 2, 0, 0));\n"
+      "   return float4(ty.Load(int4(p, 0, 0)), c.x, c.y, 1);\n"
+      "}\n";
+   static ID3D11VertexShader *vs;
+   static ID3D11PixelShader *ps;
+   ID3D11ShaderResourceView *srv[2] = {};
+   ID3D11Texture2D *rt = NULL, *st = NULL;
+   ID3D11RenderTargetView *rtv = NULL;
+   D3D11_TEXTURE2D_DESC d = {};
+   D3D11_MAPPED_SUBRESOURCE m;
+   int rc = 1;
+
+   if (!vs) {
+      ID3DBlob *vsb = NULL, *psb = NULL, *err = NULL;
+      if (FAILED(D3DCompile(vs_src, sizeof vs_src - 1, "vs", NULL, NULL, "main", "vs_4_0", 0, 0, &vsb, &err)) ||
+          FAILED(D3DCompile(ps_src, sizeof ps_src - 1, "ps", NULL, NULL, "main", "ps_4_0", 0, 0, &psb, &err))) {
+         printf("P010 plane views: D3DCompile: %s\n", err ? (const char *)err->GetBufferPointer() : "failed");
+         return 1;
+      }
+      t->dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), NULL, &vs);
+      t->dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), NULL, &ps);
+      vsb->Release();
+      psb->Release();
+      if (!vs || !ps)
+         return 1;
+   }
+   for (int i = 0; i < 2; i++) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.Format = i ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+      sd.Texture2DArray.MipLevels = 1;
+      sd.Texture2DArray.FirstArraySlice = slot;
+      sd.Texture2DArray.ArraySize = 1;
+      HRESULT hr = t->dev->CreateShaderResourceView(t->tex, &sd, &srv[i]);
+      if (FAILED(hr)) {
+         printf("P010 slice %u as %s view: 0x%08lx\n", slot, i ? "R16G16_UNORM" : "R16_UNORM", (unsigned long)hr);
+         goto done;
+      }
+   }
+   d.Width = t->tex_w;
+   d.Height = t->tex_h;
+   d.MipLevels = 1;
+   d.ArraySize = 1;
+   d.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+   d.SampleDesc.Count = 1;
+   d.Usage = D3D11_USAGE_DEFAULT;
+   d.BindFlags = D3D11_BIND_RENDER_TARGET;
+   if (FAILED(t->dev->CreateTexture2D(&d, NULL, &rt)) || FAILED(t->dev->CreateRenderTargetView(rt, NULL, &rtv)))
+      goto done;
+   d.Usage = D3D11_USAGE_STAGING;
+   d.BindFlags = 0;
+   d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   if (FAILED(t->dev->CreateTexture2D(&d, NULL, &st)))
+      goto done;
+   {
+      D3D11_VIEWPORT vp = { 0, 0, (float)t->tex_w, (float)t->tex_h, 0, 1 };
+      t->ctx->OMSetRenderTargets(1, &rtv, NULL);
+      t->ctx->RSSetViewports(1, &vp);
+      t->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      t->ctx->IASetInputLayout(NULL);
+      t->ctx->VSSetShader(vs, NULL, 0);
+      t->ctx->PSSetShader(ps, NULL, 0);
+      t->ctx->PSSetShaderResources(0, 2, srv);
+      t->ctx->Draw(3, 0);
+      ID3D11ShaderResourceView *none[2] = {};
+      t->ctx->PSSetShaderResources(0, 2, none);
+      t->ctx->OMSetRenderTargets(0, NULL, NULL);
+      t->ctx->CopyResource(st, rt);
+   }
+   if (FAILED(t->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)))
+      goto done;
+   {
+      const unsigned cw = w / 2, ch = h / 2;
+      const uint16_t *fu = frame16 + (size_t)w * h, *fv = fu + (size_t)cw * ch;
+      unsigned bad = 0;
+      for (unsigned y = 0; y < (h & ~1u); y++)
+         for (unsigned x = 0; x < (w & ~1u); x++) {
+            const uint16_t *p = (const uint16_t *)((const uint8_t *)m.pData + (size_t)(y + y0) * m.RowPitch) +
+                                (size_t)(x + x0) * 4;
+            const unsigned wy = frame16[(size_t)y * w + x] << 6;
+            const unsigned wu = fu[(size_t)(y / 2) * cw + x / 2] << 6, wv = fv[(size_t)(y / 2) * cw + x / 2] << 6;
+            if (p[0] != wy || p[1] != wu || p[2] != wv) {
+               if (!bad++)
+                  printf("P010 plane views, slice %u at %u,%u: got Y %u Cb %u Cr %u, want %u %u %u\n", slot,
+                         x + x0, y + y0, p[0], p[1], p[2], wy, wu, wv);
+            }
+         }
+      t->ctx->Unmap(st, 0);
+      rc = bad ? 2 : 0;
+   }
+done:
+   if (rtv) rtv->Release();
+   if (rt) rt->Release();
+   if (st) st->Release();
+   for (int i = 0; i < 2; i++)
+      if (srv[i])
+         srv[i]->Release();
+   return rc;
+}
+
 /* A shown frame: the w x h part at (x0, y0) of slice slot, as I420. */
 static void
-output(CTest *t, int slot, unsigned x0, unsigned y0, unsigned w, unsigned h, unsigned index)
+output_body(CTest *t, int slot, unsigned x0, unsigned y0, unsigned w, unsigned h, unsigned index)
 {
    D3D11_MAPPED_SUBRESOURCE m;
    unsigned cw = (w + 1) / 2, ch = (h + 1) / 2;
-   size_t fsize = (size_t)w * h + 2 * (size_t)cw * ch;
+   const unsigned bps = t->format == DXGI_FORMAT_P010 ? 2 : 1;     /* bytes a sample */
+   size_t fsize = ((size_t)w * h + 2 * (size_t)cw * ch) * bps;
    HRESULT hr;
 
    if (!t->dec || slot < 0 || (unsigned)slot >= t->slots)
@@ -285,21 +438,56 @@ output(CTest *t, int slot, unsigned x0, unsigned y0, unsigned w, unsigned h, uns
    const uint8_t *s = (const uint8_t *)m.pData;
    const uint8_t *c = s + (size_t)m.RowPitch * t->tex_h;
    uint8_t *p = t->frame;
-   for (unsigned y = 0; y < h; y++, p += w)
-      memcpy(p, s + (size_t)(y + y0) * m.RowPitch + x0, w);
-   uint8_t *u = p, *v = p + (size_t)cw * ch;
-   for (unsigned y = 0; y < ch; y++)
-      for (unsigned x = 0; x < cw; x++) {
-         const uint8_t *q = c + (size_t)(y + y0 / 2) * m.RowPitch + (x + x0 / 2) * 2;
-         u[y * cw + x] = q[0];
-         v[y * cw + x] = q[1];
+   if (bps == 2) {
+      /* P010 to yuv420p10le */
+      uint16_t *o = (uint16_t *)t->frame, *ou = o + (size_t)w * h, *ov = ou + (size_t)cw * ch;
+      for (unsigned y = 0; y < h; y++) {
+         const uint16_t *row = (const uint16_t *)(s + (size_t)(y + y0) * m.RowPitch) + x0;
+         for (unsigned x = 0; x < w; x++)
+            *o++ = (uint16_t)(row[x] >> 6);
       }
+      for (unsigned y = 0; y < ch; y++) {
+         const uint16_t *row = (const uint16_t *)(c + (size_t)(y + y0 / 2) * m.RowPitch) + x0;
+         for (unsigned x = 0; x < cw; x++) {
+            ou[y * cw + x] = (uint16_t)(row[2 * x] >> 6);
+            ov[y * cw + x] = (uint16_t)(row[2 * x + 1] >> 6);
+         }
+      }
+   } else {
+      for (unsigned y = 0; y < h; y++, p += w)
+         memcpy(p, s + (size_t)(y + y0) * m.RowPitch + x0, w);
+      uint8_t *u = p, *v = p + (size_t)cw * ch;
+      for (unsigned y = 0; y < ch; y++)
+         for (unsigned x = 0; x < cw; x++) {
+            const uint8_t *q = c + (size_t)(y + y0 / 2) * m.RowPitch + (x + x0 / 2) * 2;
+            u[y * cw + x] = q[0];
+            v[y * cw + x] = q[1];
+         }
+   }
    t->ctx->Unmap(t->staging, 0);
 
    md5_update(&t->total, t->frame, fsize);
    if (t->out)
       fwrite(t->frame, 1, fsize, t->out);
-   if (t->opt.fake) {
+   if (t->opt.srv) {
+      int src = bps == 2 ? check_p010_planes(t, (unsigned)slot, x0, y0, w, h, (const uint16_t *)t->frame) : -1;
+      if (bps == 1) {
+         ID3D11ShaderResourceView *srv[2] = {};
+         src = vp_make_plane_views(t->dev, t->tex, (UINT)slot, srv) ? 1
+             : vp_check_plane_views(t->dev, t->ctx, srv, (UINT)slot, t->tex_w, t->tex_h, x0, y0, w, h, t->frame);
+         for (int i = 0; i < 2; i++)
+            if (srv[i])
+               srv[i]->Release();
+      }
+      t->srv_frames++;
+      if (src) {
+         t->srv_bad++;
+         if (t->srv_bad <= 3)
+            printf("frame %u (pic %u, slot %d): plane views %s\n", t->frames_out, index, slot,
+                   src == 2 ? "MISMATCH" : "failed");
+      }
+   }
+   if (t->opt.fake && bps == 1) {
       uint8_t ly = (uint8_t)t->slot_status[slot], lu = vdec_fake_cb((unsigned)slot),
               lv = vdec_fake_cr((unsigned)slot);
       size_t bad = 0, ysz = (size_t)w * h, usz = (size_t)cw * ch;
@@ -323,6 +511,23 @@ output(CTest *t, int slot, unsigned x0, unsigned y0, unsigned w, unsigned h, uns
    t->frames_out++;
 }
 
+/* output() timed; VDECTEST_NO_READBACK=1 skips the read-back (a player shows
+ * the texture and reads nothing back). */
+static void
+output(CTest *t, int slot, unsigned x0, unsigned y0, unsigned w, unsigned h, unsigned index)
+{
+   static int skip = -1;
+   if (skip < 0)
+      skip = getenv("VDECTEST_NO_READBACK") != NULL;
+   if (skip) {
+      t->frames_out++;
+      return;
+   }
+   double t0 = step_ms();
+   output_body(t, slot, x0, y0, w, h, index);
+   g_ms_out += step_ms() - t0;
+}
+
 /* ----------------------------------------------------------------- HEVC */
 
 static int
@@ -334,6 +539,11 @@ hevc_decode(void *ctx, const HevcPicture *pic)
    unsigned ns = 0, slot = V383_PIC_INDEX(pp.CurrPic);
 
    if (!t->dec) {
+      if (V383_HEVC_BIT_DEPTH_LUMA_MINUS8(&pp)) {
+         t->guid = &ProfileHevcMain10;
+         t->name = "HEVC Main 10";
+         t->format = DXGI_FORMAT_P010;
+      }
       int rc = setup_decoder(t, pic->width, pic->height);
       if (rc) {
          t->failed = rc;
@@ -455,6 +665,7 @@ codec_run(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11VideoDevice *vdev, 
    t->vdev = vdev;
    t->vctx = vctx;
    t->opt = *opt;
+   t->format = DXGI_FORMAT_NV12;
    if (opt->ref && !(t->ref = read_whole(opt->ref, &t->ref_len))) {
       fprintf(stderr, "cannot read %s\n", opt->ref);
       return 1;
@@ -537,6 +748,18 @@ codec_run(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11VideoDevice *vdev, 
    md5_final(&t->total, hex);
    printf("%s: pictures %u, frames out %u, decode errors %u\n", t->name, t->pictures, t->frames_out,
           t->decode_errors);
+   if (t->t_start.QuadPart && t->pictures) {
+      LARGE_INTEGER now, f;
+      QueryPerformanceCounter(&now);
+      QueryPerformanceFrequency(&f);
+      double ms = (double)(now.QuadPart - t->t_start.QuadPart) * 1000.0 / (double)f.QuadPart;
+      printf("decode time %.0f ms, %.2f ms a picture (%.1f pictures/s), with the read-backs\n", ms,
+             ms / t->pictures, t->pictures * 1000.0 / ms);
+   }
+   if (t->pictures)
+      printf("per picture: BeginFrame %.2f ms, buffers %.2f ms, SubmitDecoderBuffers %.2f ms, EndFrame %.2f ms; "
+             "read-back %.2f ms a frame\n", g_ms_begin / t->pictures, g_ms_fill / t->pictures,
+             g_ms_submit / t->pictures, g_ms_end / t->pictures, t->frames_out ? g_ms_out / t->frames_out : 0.0);
    printf("output md5 %s\n", hex);
    if (t->opt.fake || t->ref) {
       printf("%s: %s", t->opt.fake ? "fake pattern" : "reference",
@@ -547,7 +770,10 @@ codec_run(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11VideoDevice *vdev, 
          printf(" (the reference has %zu bytes more)", t->ref_len - t->ref_off);
       printf("\n");
    }
-   rc = (prc || t->decode_errors || t->mismatches || !t->frames_out ||
+   if (t->opt.srv)
+      printf("plane views: %u frames read through them, %s (%u differ)\n", t->srv_frames,
+             t->srv_bad ? "MISMATCH" : "MATCH", t->srv_bad);
+   rc = (prc || t->decode_errors || t->mismatches || t->srv_bad || !t->frames_out ||
          (t->ref && t->ref_off != t->ref_len)) ? 2 : 0;
 
 done:
